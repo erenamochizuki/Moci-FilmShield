@@ -4,7 +4,7 @@
 
 独立 mod ID：`moci_filmshield`；版本：1.0.0（正式版）；API 主版本：1。1.0.0 之前发布的 1.1.0～1.4.0 都是测试版，版本号只作历史记录。目标环境为 **Starsector 0.98 / Java 17**。
 
-玩家与接入者请先阅读本目录的 [接入与兼容说明.md](接入与兼容说明.md)，该文件也随游戏用发布包提供，包含多个贴膜盾同时安装时的优先规则。
+怎么用请先看 [使用说明.md](使用说明.md)（玩家安装与设置、mod 作者三种接入方式）；让 AI 助手接入或修改本前置时，让它读 [AGENTS.md](AGENTS.md)。多个贴膜盾同时安装时的优先规则和更细的兼容行为见 [接入与兼容说明.md](接入与兼容说明.md)。这三份文件都随游戏用发布包提供。
 
 这是从 Moci GN 护盾提取的公共运行库，包含伤害结算、模块跟随、状态 HUD、命中特效、GLSL 着色器、法线合成与降级渲染。只依赖游戏、LazyLib 和 GraphicsLib；不需要安装 Moci、BoxUtil、MagicLib 或 LunaLib。
 
@@ -26,7 +26,7 @@
 
 IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项目和 `MociShipPack` 工件。工件布局只保留 `moci` 模块编译输出，不要添加前置依赖的解压内容。旧配置曾把前置类编译到本体的 `target/classes`，切换时需要一次 clean；仅重新生成 JAR 不会清除这些旧 class。前置只使用自己的 `build.ps1` 独立生成 `FilmShield.jar`。
 
-运行 `./package.ps1` 构建并生成 `releases/Moci的贴膜盾前置-1.0.0.zip`；已完成构建时可加 `-SkipBuild`。游戏用发布包包含 mod_info.json、jars、data、graphics，以及 README、接入与兼容说明、验证记录和接入示例。src、tests 随源码仓库提供。
+运行 `./package.ps1` 构建并生成 `releases/Moci的贴膜盾前置-1.0.0.zip`；已完成构建时可加 `-SkipBuild`。游戏用发布包包含 mod_info.json、jars、data、graphics，以及 README、使用说明、AGENTS.md、接入与兼容说明、验证记录和接入示例。src、tests 随源码仓库提供。
 
 ## 接入方式
 
