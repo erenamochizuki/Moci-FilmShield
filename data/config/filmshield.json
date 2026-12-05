@@ -3,5 +3,6 @@
   "enableFighterLimit": false,
   "fighterLimit": 150,
   "enableNormalRelief": true,
+  "enableEdgeGlow": true,
   "enableShaders": true
 }

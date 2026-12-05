@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.nio.ByteBuffer;
@@ -112,6 +113,23 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private boolean normalCompositeInitialized = false;
     private int flatNormalTexture = -1;
 
+    // 外缘发光：把船体轮廓（和模板同一套透明度阈值）画进一张贴图，着色器在轮廓边缘采样出柔光
+    private static final int SILHOUETTE_TEXTURE_SIZE = 512;
+    // 外侧柔光宽度（世界单位，1 倍缩放下等于像素）按碰撞半径线性换算：
+    // 扎古 Moci_MS_06（34.5）为 2，抚子号 Moci_Nadesico（243.5）为 8，超出两端取端点值。
+    private static final float EDGE_GLOW_MIN_WIDTH = 2f;
+    private static final float EDGE_GLOW_MAX_WIDTH = 8f;
+    private static final float EDGE_GLOW_MIN_RADIUS = 34.5f;
+    private static final float EDGE_GLOW_MAX_RADIUS = 243.5f;
+    private static final float EDGE_GLOW_WIDTH_PER_RADIUS =
+            (EDGE_GLOW_MAX_WIDTH - EDGE_GLOW_MIN_WIDTH) / (EDGE_GLOW_MAX_RADIUS - EDGE_GLOW_MIN_RADIUS); // 编译期常量
+    private static final float EDGE_GLOW_STRENGTH = 0.8f; // 外缘发光亮度
+    private int silhouetteTexture = -1;
+    private int silhouetteBuffer = -1;
+    private boolean silhouetteInitialized = false;
+    private boolean silhouetteFailed = false; // 建失败后本场不再重试
+    private boolean rimUniformAvailable = false;
+
     // 着色器文件路径
     private static final String SHADER_VERT_PATH = "data/shaders/filmshield.vert";
     private static final String SHADER_FRAG_PATH = "data/shaders/filmshield.frag";
@@ -145,6 +163,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         uniform = null;
         shaderInitialized = false;
         normalUniformsAvailable = false;
+        rimUniformAvailable = false;
         shaderStateInitialized = false;
         currentShader = -1;
 
@@ -169,7 +188,8 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                         GL20.glGetUniformLocation(shader, "normalCtrl"),
                         GL20.glGetUniformLocation(shader, "normalLightDir"),
                         GL20.glGetUniformLocation(shader, "lowColor"),
-                        GL20.glGetUniformLocation(shader, "highColor")
+                        GL20.glGetUniformLocation(shader, "highColor"),
+                        GL20.glGetUniformLocation(shader, "rimTex")
                 };
 
                 // 核心uniform必须可用；法线uniform允许在部分驱动上降级
@@ -181,6 +201,8 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                     }
                 }
                 normalUniformsAvailable = uniform[6] != -1 && uniform[7] != -1 && uniform[8] != -1;
+                // 外缘发光可选：取不到 rimTex 就不画，不影响护盾本体
+                rimUniformAvailable = uniform[11] != -1;
                 // 颜色 uniform 只降级、不否决：取不到时颜色会留在 (0,0,0) 变成黑盾，但整条着色器路径
                 // 仍可用。与其让全部效果退回固定管线，不如留下一条可查的日志。
                 if (uniform[9] == -1 || uniform[10] == -1) {
@@ -286,9 +308,12 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             vboInitialized = false;
         }
         cleanupNormalResources();
+        cleanupSilhouetteResources();
         // 共享着色器程序跨战斗复用，不在单个渲染器清理时删除
         renderableShieldShips.clear();
         shieldSpreadProgress.clear();
+        spreadRadiusCache.clear();
+        shieldFade.clear();
         reportedRenderPaths.clear();
         diagnosticWarnings.clear();
         shaderInitialized=false;
@@ -313,8 +338,8 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         currentFighterCount = 0;
         renderableShieldShips.clear();
 
-        Set<ShipAPI> shieldShipsThisFrame = new HashSet<ShipAPI>();
-        Set<ShipAPI> activeShieldShipsThisFrame = new HashSet<ShipAPI>();
+        // 本帧还看得见护盾的舰船：开着盾，或者关盾后还在 0.2 秒的熄灭过程里
+        Set<ShipAPI> visibleShieldShipsThisFrame = new HashSet<ShipAPI>();
 
         for (ShipAPI ship : engine.getShips()) {
             if (ship.isFighter()) {
@@ -325,29 +350,52 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                 continue;
             }
 
-            shieldShipsThisFrame.add(ship);
             if (!ship.isStationModule()) {
                 renderableShieldShips.add(ship);
             }
 
-            if (isShieldActive(ship)) {
-                activeShieldShipsThisFrame.add(ship);
-                Float progressObj = shieldSpreadProgress.get(ship);
-                float progress = progressObj != null ? progressObj : 0f;
-                // 统一存储0..1的进度，便于按舰体级别和半径灵活调整周期。
-                progress += amount / getSpreadCycleTime(ship);
-                if (progress >= 1f) {
-                    progress -= (float) Math.floor(progress);
-                }
-                shieldSpreadProgress.put(ship, progress);
+            // 点亮程度：开盾时往 1 升，关盾时往 0 降，各用 SHIELD_FADE_TIME 秒。
+            // 熄灭途中再开盾，从当前值继续往上升；扩散进度在熄灭期间照常推进，重新点亮时接着走。
+            Float fadeObj = shieldFade.get(ship);
+            float fade = fadeObj != null ? fadeObj : 0f;
+            float step = amount * SHIELD_FADE_SPEED;
+            fade = isShieldActive(ship) ? Math.min(1f, fade + step) : Math.max(0f, fade - step);
+            if (fade <= 0f) {
+                continue;
             }
+            shieldFade.put(ship, fade);
+            visibleShieldShipsThisFrame.add(ship);
+
+            // 每帧算一次扩散半径（要遍历全部武器），渲染时直接读缓存
+            spreadRadiusCache.put(ship, computeSpreadRadius(ship));
+            Float progressObj = shieldSpreadProgress.get(ship);
+            float progress = progressObj != null ? progressObj : 0f;
+            // 统一存储0..1的进度，便于按舰体级别和半径灵活调整周期。
+            progress += amount / getSpreadCycleTime(ship);
+            if (progress >= 1f) {
+                progress -= (float) Math.floor(progress);
+            }
+            shieldSpreadProgress.put(ship, progress);
         }
 
-        for (ShipAPI ship : new ArrayList<ShipAPI>(shieldSpreadProgress.keySet())) {
-            if (!shieldShipsThisFrame.contains(ship) || !activeShieldShipsThisFrame.contains(ship)) {
-                shieldSpreadProgress.remove(ship);
-            }
+        // 完全熄灭、阵亡、拆掉贴膜盾的舰船一并清掉
+        shieldFade.keySet().retainAll(visibleShieldShipsThisFrame);
+        shieldSpreadProgress.keySet().retainAll(visibleShieldShipsThisFrame);
+        spreadRadiusCache.keySet().retainAll(visibleShieldShipsThisFrame);
+    }
+
+    private static final float SHIELD_FADE_TIME = 0.2f; // 开盾点亮、关盾熄灭的时长（秒）
+    private static final float SHIELD_FADE_SPEED = 1f / SHIELD_FADE_TIME; // 编译期常量，每帧只乘不除
+    private final Map<ShipAPI, Float> shieldFade = new HashMap<>(); // 每艘船的点亮程度 0..1
+
+    // 护盾当前的显示强度（带平滑缓动），0 表示完全熄灭、不画
+    private float getShieldVisibility(ShipAPI ship) {
+        Float fade = shieldFade.get(ship);
+        if (fade == null) {
+            return 0f;
         }
+        float f = fade;
+        return f * f * (3f - 2f * f);
     }
 
     private boolean hasGNShield(ShipAPI ship) { return FilmShield.visual(ship)!=null; }
@@ -367,12 +415,76 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
 
     private static final float SPREAD_RADIUS_PADDING = 50f; // 标准扩散半径额外增加的边距
     private static final float SPREAD_RADIUS_MULT = 1.2f; // 标准扩散半径额外的倍率
+    // 按轮廓最远点算的扩散半径：波走到最远处时约在外扩段的一半，还剩约六成亮度
+    private static final float SPREAD_EXTENT_MULT = 1.15f;
+    private static final float SPREAD_EXTENT_PADDING = 20f;
+    private static final float SPREAD_EXTENT_MAX_MULT = 2.5f; // 扩散半径最多取标准公式的倍数
+    private static final float MODULE_ATTACH_SLACK = 50f; // 判断模块是否挂在母舰上时多给的余量
+    private final Map<ShipAPI, Float> spreadRadiusCache = new HashMap<>(); // 本帧算好的扩散半径
 
-    // 统一取得护盾视觉半径，原版护盾优先，独立GN力场退回碰撞半径。
     private float getSpreadRadius(ShipAPI ship) {
+        Float cached = spreadRadiusCache.get(ship);
+        return cached != null ? cached : computeSpreadRadius(ship);
+    }
+
+    // 扩散半径取两者较大：护盾视觉半径的标准公式（原版护盾优先，独立GN力场退回碰撞半径），
+    // 以及舰体轮廓离护盾中心最远点的距离。后者把模块和全部武器（装饰、内置都在 getAllWeapons 里）算进去，
+    // 让手臂、大型武器伸出去很远的机体（如夜莺 Moci_MSN_04_2）也能被波扫到、不被绘制范围裁掉。
+    private float computeSpreadRadius(ShipAPI ship) {
         ShieldVisual visual=FilmShield.visual(ship);
         float radius=visual==null?ship.getCollisionRadius():visual.getRadius(ship);
-        return Math.max(1f,radius*SPREAD_RADIUS_MULT+SPREAD_RADIUS_PADDING);
+        float standard=radius*SPREAD_RADIUS_MULT+SPREAD_RADIUS_PADDING;
+        Vector2f center=visual==null?ship.getLocation():visual.getCenter(ship);
+        float extent=getSilhouetteExtent(ship,center);
+        float wanted=Math.max(standard,extent*SPREAD_EXTENT_MULT+SPREAD_EXTENT_PADDING);
+        float limit=standard*SPREAD_EXTENT_MAX_MULT;
+        if(wanted>limit) {
+            // 兜底：绘制范围过大会让轮廓贴图分辨率塌掉（外缘发光铺满整船），截断并记一次日志便于查是哪艘船
+            diagnosticWarning("spread_radius_clamped:"+ship.getHullSpec().getHullId(),"spread radius "+wanted
+                    +" clamped to "+limit+" (standard="+standard+", extent="+extent+"); "+shipIdentity(ship),null);
+            wanted=limit;
+        }
+        return Math.max(1f,wanted);
+    }
+
+    // 舰体、模块、武器（底座、主体、枪管）贴图离 center 最远可能到多远（保守上界，宁大勿小）。
+    // 只算模板里真正会画的部分，和 groupModulesByTexture / collectShapeWeapons 用同一套筛选。
+    private static float getSilhouetteExtent(ShipAPI ship, Vector2f center) {
+        float extent = spriteReach(ship.getSpriteAPI(), ship.getLocation(), center);
+        List<ShipAPI> modules = ship.getChildModulesCopy();
+        if (modules != null) {
+            for (ShipAPI module : modules) {
+                if (module == null || !module.isAlive() || module.isHulk() || !isModuleAttached(ship, module)) continue;
+                extent = Math.max(extent, spriteReach(module.getSpriteAPI(), module.getLocation(), center));
+            }
+        }
+        for (WeaponAPI weapon : ship.getAllWeapons()) {
+            if (!shouldRenderWeapon(weapon)) continue;
+            Vector2f location = weaponRenderLocation(ship, weapon);
+            extent = Math.max(extent, spriteReach(weapon.getUnderSpriteAPI(), location, center));
+            extent = Math.max(extent, spriteReach(weapon.getSprite(), location, center));
+            extent = Math.max(extent, spriteReach(weapon.getBarrelSpriteAPI(), location, center));
+        }
+        return extent;
+    }
+
+    // 挂在母舰上的模块离母舰不会超过两者碰撞半径之和。更远的是被脚本挪走藏起来的
+    // （大和的宇宙隼模块战斗中停在约一百万单位外），不算进轮廓，否则扩散半径会被撑到一百万。
+    private static boolean isModuleAttached(ShipAPI ship, ShipAPI module) {
+        float maxDistance = ship.getCollisionRadius() + module.getCollisionRadius() + MODULE_ATTACH_SLACK;
+        float dx = module.getLocation().x - ship.getLocation().x;
+        float dy = module.getLocation().y - ship.getLocation().y;
+        return dx * dx + dy * dy <= maxDistance * maxDistance;
+    }
+
+    // 贴图绕 location 处的支点旋转，任意朝向下离 center 的最远距离不超过：
+    // 支点到 center 的距离 + 半对角线 + 支点偏离贴图中心的距离
+    private static float spriteReach(SpriteAPI sprite, Vector2f location, Vector2f center) {
+        if (sprite == null || location == null) return 0f;
+        float w = sprite.getWidth(), h = sprite.getHeight();
+        float ox = sprite.getCenterX() - w * 0.5f, oy = sprite.getCenterY() - h * 0.5f;
+        float dx = location.x - center.x, dy = location.y - center.y;
+        return (float) (Math.sqrt(dx * dx + dy * dy) + 0.5 * Math.sqrt(w * w + h * h) + Math.sqrt(ox * ox + oy * oy));
     }
 
     // 给不同舰体级别一个基础扩散周期，先拉开大体节奏差异。
@@ -421,7 +533,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             return null;
         }
 
-        if(!isShieldActive(ship)) return null;
+        if(getShieldVisibility(ship)<=0f) return null; // 开着盾或还在熄灭过程里
         ShieldVisual visual=FilmShield.visual(ship);
         float spreadRadius=getSpreadRadius(ship);
         Vector2f shieldCenter=new Vector2f(visual.getCenter(ship));
@@ -529,9 +641,9 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         return maxSize;
     }
 
-    private boolean shouldRenderWeapon(WeaponAPI weapon) {
-        // 优化的武器过滤逻辑
-        if (weapon.getSprite() == null)
+    private static boolean shouldRenderWeapon(WeaponAPI weapon) {
+        // 主体、枪管、底座至少有一张贴图（海牛的步枪只在枪管贴图里）
+        if (weapon.getSprite() == null && weapon.getBarrelSpriteAPI() == null && weapon.getUnderSpriteAPI() == null)
             return false;
         // 与抽离前的 Moci 渲染一致：停用（受损待修）的武器不参与贴膜遮罩
         if (weapon.isDisabled())
@@ -542,27 +654,47 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                 (weapon.getSlot().isBuiltIn() || weapon.getSlot().isDecorative());
     }
 
-    /**
-     * GPU优化：按纹理ID分组武器，减少纹理绑定次数
-     * 注意：保持Java7兼容性，不使用diamond运算符
-     */
-    private Map<Integer, ArrayList<WeaponAPI>> groupWeaponsByTexture(ShipAPI ship) {
-        Map<Integer, ArrayList<WeaponAPI>> weaponsByTexture = new HashMap<Integer, ArrayList<WeaponAPI>>();
-
+    /** 模板和轮廓贴图要画外形的武器，两边共用同一份名单，保证判断一致。 */
+    private static ArrayList<WeaponAPI> collectShapeWeapons(ShipAPI ship) {
+        ArrayList<WeaponAPI> weapons = new ArrayList<WeaponAPI>();
         for (WeaponAPI weapon : ship.getAllWeapons()) {
-            if (weapon.getSprite() != null && shouldRenderWeapon(weapon)) {
-                int textureId = weapon.getSprite().getTextureId();
-
-                ArrayList<WeaponAPI> weaponList = weaponsByTexture.get(textureId);
-                if (weaponList == null) {
-                    weaponList = new ArrayList<WeaponAPI>();
-                    weaponsByTexture.put(textureId, weaponList);
-                }
-                weaponList.add(weapon);
+            if (shouldRenderWeapon(weapon)) {
+                weapons.add(weapon);
             }
         }
+        return weapons;
+    }
 
-        return weaponsByTexture;
+    // 武器的绘制位置：装饰性光束武器按原版加上渲染偏移（大和船体外观 DECO_6 就是这种）
+    private static Vector2f weaponRenderLocation(ShipAPI ship, WeaponAPI weapon) {
+        Vector2f offset = weapon.getRenderOffsetForDecorativeBeamWeaponsOnly();
+        if (weapon.isDecorative() && weapon.isBeam() && offset != null) {
+            Vector2f rotated = VectorUtils.rotate(offset, ship.getFacing(), new Vector2f());
+            return Vector2f.add(weapon.getLocation(), rotated, new Vector2f());
+        }
+        return weapon.getLocation();
+    }
+
+    /**
+     * 画一件武器的完整外形：底座、枪管、主体（和原版一样，枪管用 renderBarrel 处理后坐与多管）。
+     * 透明度倍率临时设为 1、画完还原，原因见 renderSilhouetteSprite。
+     */
+    private static void renderWeaponShape(ShipAPI ship, WeaponAPI weapon) {
+        Vector2f location = weaponRenderLocation(ship, weapon);
+        SpriteAPI under = weapon.getUnderSpriteAPI();
+        if (under != null) {
+            renderSilhouetteSprite(under, location);
+        }
+        SpriteAPI barrel = weapon.getBarrelSpriteAPI();
+        if (barrel != null) {
+            float alphaMult = barrel.getAlphaMult();
+            weapon.renderBarrel(barrel, location, 1f);
+            barrel.setAlphaMult(alphaMult);
+        }
+        SpriteAPI main = weapon.getSprite();
+        if (main != null) {
+            renderSilhouetteSprite(main, location);
+        }
     }
 
     /**
@@ -574,7 +706,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
 
         if (ship.getChildModulesCopy() != null) {
             for (ShipAPI module : ship.getChildModulesCopy()) {
-                if (module.getSpriteAPI() != null) {
+                if (module.getSpriteAPI() != null && isModuleAttached(ship, module)) {
                     int textureId = module.getSpriteAPI().getTextureId();
 
                     ArrayList<ShipAPI> moduleList = modulesByTexture.get(textureId);
@@ -795,6 +927,195 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         }
 
         normalCompositeInitialized = false;
+    }
+
+    private void initializeSilhouetteBuffer() {
+        if (silhouetteInitialized || silhouetteFailed || !ShaderLib.areBuffersAllowed()) {
+            return;
+        }
+        silhouetteTexture = GL11.glGenTextures();
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, silhouetteTexture);
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, SILHOUETTE_TEXTURE_SIZE, SILHOUETTE_TEXTURE_SIZE, 0,
+                GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, (ByteBuffer) null);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL11.GL_CLAMP);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL11.GL_CLAMP);
+
+        if (ShaderLib.useBufferCore()) {
+            silhouetteBuffer = ShaderLib.makeFramebuffer(GL30.GL_COLOR_ATTACHMENT0, silhouetteTexture,
+                    SILHOUETTE_TEXTURE_SIZE, SILHOUETTE_TEXTURE_SIZE, 0);
+        } else if (ShaderLib.useBufferARB()) {
+            silhouetteBuffer = ShaderLib.makeFramebuffer(ARBFramebufferObject.GL_COLOR_ATTACHMENT0,
+                    silhouetteTexture, SILHOUETTE_TEXTURE_SIZE, SILHOUETTE_TEXTURE_SIZE, 0);
+        } else {
+            silhouetteBuffer = ShaderLib.makeFramebuffer(EXTFramebufferObject.GL_COLOR_ATTACHMENT0_EXT,
+                    silhouetteTexture, SILHOUETTE_TEXTURE_SIZE, SILHOUETTE_TEXTURE_SIZE, 0);
+        }
+
+        silhouetteInitialized = silhouetteBuffer > 0;
+        if (!silhouetteInitialized) {
+            silhouetteFailed = true;
+            // 建不出离屏缓冲时只是不画外缘发光，护盾本体照常
+            diagnosticWarning("silhouette_fbo_failed", "silhouette framebuffer creation failed; buffer="
+                    + silhouetteBuffer + "; edge glow disabled", null);
+            GL11.glDeleteTextures(silhouetteTexture);
+            silhouetteTexture = -1;
+            silhouetteBuffer = -1;
+        }
+    }
+
+    private void cleanupSilhouetteResources() {
+        if (silhouetteBuffer > 0) {
+            if (ShaderLib.useBufferCore()) {
+                GL30.glDeleteFramebuffers(silhouetteBuffer);
+            } else if (ShaderLib.useBufferARB()) {
+                ARBFramebufferObject.glDeleteFramebuffers(silhouetteBuffer);
+            } else {
+                EXTFramebufferObject.glDeleteFramebuffersEXT(silhouetteBuffer);
+            }
+        }
+        if (silhouetteTexture != -1) {
+            GL11.glDeleteTextures(silhouetteTexture);
+        }
+        silhouetteBuffer = -1;
+        silhouetteTexture = -1;
+        silhouetteInitialized = false;
+        silhouetteFailed = false;
+    }
+
+    /**
+     * 把舰船、模块和武器的轮廓画进 silhouetteTexture，映射和法线合成贴图相同（贴图 UV 等于护盾四边形的 fragUV）。
+     * 透明度阈值和模板缓冲一致，所以贴图里的轮廓就是护盾能画的范围。
+     */
+    private boolean renderSilhouetteTexture(ShipAPI ship, Vector2f shieldCenter, float shieldSize,
+            Map<Integer, ArrayList<ShipAPI>> modulesByTexture, ArrayList<WeaponAPI> shapeWeapons) {
+        if (!ShaderLib.areBuffersAllowed() || ship.getSpriteAPI() == null || shieldSize <= 0f) {
+            return false;
+        }
+
+        int previousFramebuffer = GL11.glGetInteger(0x8CA6); // FRAMEBUFFER_BINDING (core/ARB/EXT)
+        initializeSilhouetteBuffer();
+        bindFramebuffer(previousFramebuffer);
+        if (!silhouetteInitialized) {
+            return false;
+        }
+
+        GL20.glUseProgram(0);
+        currentShader = 0;
+        GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
+        GL11.glMatrixMode(GL11.GL_PROJECTION);
+        GL11.glPushMatrix();
+        GL11.glMatrixMode(GL11.GL_MODELVIEW);
+        GL11.glPushMatrix();
+        try {
+            bindFramebuffer(silhouetteBuffer);
+            GL11.glViewport(0, 0, SILHOUETTE_TEXTURE_SIZE, SILHOUETTE_TEXTURE_SIZE);
+            GL11.glDisable(GL11.GL_BLEND);
+            GL11.glDisable(GL11.GL_STENCIL_TEST);
+            GL11.glDisable(GL11.GL_DEPTH_TEST);
+            GL11.glEnable(GL11.GL_ALPHA_TEST);
+            GL11.glAlphaFunc(GL11.GL_GREATER, STENCIL_ALPHA_THRESHOLD);
+            GL11.glColorMask(true, true, true, true);
+            GL11.glEnable(GL11.GL_TEXTURE_2D);
+            GL11.glClearColor(0f, 0f, 0f, 0f);
+            GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
+
+            GL11.glMatrixMode(GL11.GL_PROJECTION);
+            GL11.glLoadIdentity();
+            GL11.glOrtho(0, SILHOUETTE_TEXTURE_SIZE, 0, SILHOUETTE_TEXTURE_SIZE, -1, 1);
+            GL11.glMatrixMode(GL11.GL_MODELVIEW);
+            GL11.glLoadIdentity();
+            GL11.glTranslatef(SILHOUETTE_TEXTURE_SIZE * 0.5f, SILHOUETTE_TEXTURE_SIZE * 0.5f, 0.0f);
+            float scale = SILHOUETTE_TEXTURE_SIZE / shieldSize;
+            GL11.glScalef(scale, scale, 1.0f);
+            GL11.glRotatef(-ship.getFacing(), 0.0f, 0.0f, 1.0f);
+            GL11.glTranslatef(-shieldCenter.x, -shieldCenter.y, 0.0f);
+
+            GL13.glActiveTexture(GL13.GL_TEXTURE0);
+            SpriteAPI ss = ship.getSpriteAPI();
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, ss.getTextureId());
+            renderSilhouetteSprite(ss, ship.getLocation());
+            for (Map.Entry<Integer, ArrayList<ShipAPI>> entry : modulesByTexture.entrySet()) {
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, entry.getKey());
+                for (ShipAPI module : entry.getValue()) {
+                    renderSilhouetteSprite(module.getSpriteAPI(), module.getLocation());
+                }
+            }
+            for (WeaponAPI weapon : shapeWeapons) {
+                renderWeaponShape(ship, weapon);
+            }
+        } finally {
+            GL11.glMatrixMode(GL11.GL_PROJECTION);
+            GL11.glPopMatrix();
+            GL11.glMatrixMode(GL11.GL_MODELVIEW);
+            GL11.glPopMatrix();
+            bindFramebuffer(previousFramebuffer);
+            GL11.glPopAttrib();
+        }
+        return true;
+    }
+
+    /**
+     * 轮廓贴图里按贴图本身的透明度画，不乘贴图当前的透明度倍率，和模板那一步（着色器 type 3 只看贴图透明度）判断一致。
+     * 原因：原版“选中武器闪光”（0.98a 混淆类 combat.entities.ship.A.OoOO 的闪光绘制）会把武器贴图的透明度倍率
+     * 设成 本来透明度 × 闪光亮度 × 0.5 后不改回，贴膜盾在舰船之后绘制时读到的是这个值。若照用，闪光期间武器会被
+     * 轮廓贴图漏掉、却仍在模板里，内侧细线就会把整件武器铺满（实机录屏：选中武器时整块平涂成淡蓝/粉紫）。
+     * 画完还原倍率，不改变原版留下的状态。
+     */
+    private static void renderSilhouetteSprite(SpriteAPI sprite, Vector2f location) {
+        float alphaMult = sprite.getAlphaMult();
+        sprite.setAlphaMult(1f);
+        sprite.renderAtCenter(location.x, location.y);
+        sprite.setAlphaMult(alphaMult);
+    }
+
+    /**
+     * 外缘发光：船体内侧一道贴边的细线（模板 = 1），船体外侧一圈柔光（模板 != 1）。
+     * 调用时模板缓冲里仍是本舰的轮廓，着色器已绑定，颜色与幅能 uniform 已由扩散波设置。
+     */
+    private void renderEdgeGlow(ShipAPI ship, ShieldRenderData shieldData, float spreadLevel, float combinedShieldAlpha) {
+        bindShaderOptimized();
+        GL13.glActiveTexture(GL13.GL_TEXTURE3);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, silhouetteTexture);
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
+        GL20.glUniform1i(uniform[11], 3);
+        if (normalUniformsAvailable) {
+            GL20.glUniform4f(uniform[7], 0.0f, 0.0f, 0.0f, 0.0f); // 发光不叠法线起伏
+        }
+        float renderSize = shieldData.renderSize;
+        GL20.glUniform4f(uniform[3], spreadLevel, shieldData.spreadRadius, renderSize * 0.5f, combinedShieldAlpha);
+        GL20.glUniform3f(uniform[4], 1f / renderSize, getEdgeGlowWidth(ship), EDGE_GLOW_STRENGTH);
+
+        GL11.glPushMatrix();
+        GL11.glTranslatef(shieldData.center.x, shieldData.center.y, 0.0f);
+        GL11.glRotatef(ship.getFacing(), 0.0f, 0.0f, 1.0f);
+        GL11.glEnable(GL11.GL_BLEND);
+        applyShieldBlend();
+        GL11.glStencilOp(GL11.GL_KEEP, GL11.GL_KEEP, GL11.GL_KEEP);
+
+        // renderShieldQuadVBO 会在当前矩阵上缩放，每次单独压栈
+        GL11.glStencilFunc(GL11.GL_EQUAL, 1, 255);
+        GL20.glUniform1f(uniform[2], 4.0f);
+        GL11.glPushMatrix();
+        renderShieldQuadVBO(renderSize, renderSize);
+        GL11.glPopMatrix();
+
+        GL11.glStencilFunc(GL11.GL_NOTEQUAL, 1, 255);
+        GL20.glUniform1f(uniform[2], 5.0f);
+        GL11.glPushMatrix();
+        renderShieldQuadVBO(renderSize, renderSize);
+        GL11.glPopMatrix();
+        GL11.glPopMatrix();
+
+        // 直接改了 type / state / gnColor，作废缓存
+        cachedType = cachedSpreadProgress = cachedSpreadRadius = cachedQuadRadius = cachedCombinedAlpha = -999f;
+    }
+
+    /** 外侧柔光宽度：按碰撞半径在扎古（2）和抚子号（8）之间线性换算，两端截断。 */
+    static float getEdgeGlowWidth(ShipAPI ship) {
+        float width = EDGE_GLOW_MIN_WIDTH + (ship.getCollisionRadius() - EDGE_GLOW_MIN_RADIUS) * EDGE_GLOW_WIDTH_PER_RADIUS;
+        return Math.max(EDGE_GLOW_MIN_WIDTH, Math.min(EDGE_GLOW_MAX_WIDTH, width));
     }
 
     private void bindFramebuffer(int framebuffer) {
@@ -1257,7 +1578,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             GL11.glMatrixMode(GL11.GL_MODELVIEW);
             bindShaderOptimized();
             for(ShipAPI ship:renderableShieldShips) {
-                if(shouldSkipFighterRendering(ship)||!isShieldActive(ship)) continue;
+                if(shouldSkipFighterRendering(ship)||getShieldVisibility(ship)<=0f) continue;
                 Vector2f center=FilmShield.visual(ship).getCenter(ship);
                 float offset=Vector2f.sub(center,ship.getLocation(),null).length();
                 float radius=Math.max(ship.getCollisionRadius(),getSpreadRadius(ship))+offset;
@@ -1300,7 +1621,9 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         Vector2f uv = new Vector2f(1.0f, 1.0f);
 
         // 计算透明度和效果参数
-        float combinedShieldAlphaBase = ship.getAlphaMult() * ship.getExtraAlphaMult() * ship.getExtraAlphaMult2();
+        // 舰船自身透明度 × 开关盾的点亮程度：常驻波、受击、外缘发光一起淡入淡出
+        float combinedShieldAlphaBase = ship.getAlphaMult() * ship.getExtraAlphaMult() * ship.getExtraAlphaMult2()
+                * getShieldVisibility(ship);
         float combinedShieldAlpha = combinedShieldAlphaBase * 1.0f; // 恢复简单透明度
         float spreadLevel = getShieldSpreadLevel(ship);
         ShieldVisual visual = FilmShield.visual(ship);
@@ -1328,6 +1651,11 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             if (Math.abs(3.0f - cachedType) > UNIFORM_EPSILON) {
                 cachedType = 3.0f;
             }
+            // 模板只按贴图透明度判断：清掉上一艘船留下的法线起伏，否则它会抬高透明度，
+            // 让半透明边缘进了模板却不在轮廓贴图里（外缘发光会出现错位的细线）
+            if (normalUniformsAvailable) {
+                GL20.glUniform4f(uniform[7], 0.0f, 0.0f, 0.0f, 0.0f);
+            }
         }
 
         // 渲染主舰船
@@ -1349,22 +1677,21 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             }
         }
 
-        // GPU优化：批处理渲染武器（按纹理分组）
-        Map<Integer, ArrayList<WeaponAPI>> weaponsByTexture = groupWeaponsByTexture(ship);
-        for (Map.Entry<Integer, ArrayList<WeaponAPI>> entry : weaponsByTexture.entrySet()) {
-            // 每个纹理只绑定一次
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, entry.getKey());
-
-            // 批量渲染所有使用此纹理的武器
-            for (WeaponAPI weapon : entry.getValue()) {
-                SpriteAPI weaponSpr = weapon.getSprite();
-                weaponSpr.renderAtCenter(weapon.getLocation().x, weapon.getLocation().y);
-            }
+        // 武器的完整外形（底座、枪管、主体），和轮廓贴图共用同一份名单与画法
+        ArrayList<WeaponAPI> shapeWeapons = collectShapeWeapons(ship);
+        for (WeaponAPI weapon : shapeWeapons) {
+            renderWeaponShape(ship, weapon);
         }
 
         // 额外法线合成贴图：读取舰船/武器法线，供护盾shader做起伏光照
         hasNormalRelief = FilmShieldSettings.enableNormalRelief && ENABLE_NORMAL_RELIEF && normalUniformsAvailable
                 && renderNormalCompositeTexture(ship, shieldCenter, max);
+        // 外缘发光用的轮廓贴图；需要着色器、rimTex uniform、VBO 和离屏缓冲都可用
+        if (!vboInitialized) {
+            initShieldQuadVBO();
+        }
+        boolean hasEdgeGlow = FilmShieldSettings.enableEdgeGlow && shaderInitialized && rimUniformAvailable
+                && vboInitialized && renderSilhouetteTexture(ship, shieldCenter, max, modulesByTexture, shapeWeapons);
         if (shaderInitialized) {
             bindShaderOptimized();
         }
@@ -1396,7 +1723,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         GL11.glTranslatef(shieldCenter.x, shieldCenter.y, 0.0f);
         GL11.glRotatef(ship.getFacing(), 0.0f, 0.0f, 1.0f);
         GL11.glEnable(GL11.GL_BLEND);
-        GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        applyShieldBlend();
 
         // 设置着色器参数（GN护盾定制版）- GPU优化版本
         if (shaderInitialized) {
@@ -1476,11 +1803,29 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         // 渲染击中效果
         renderHitEffects(ship, shield, hitFx, combinedShieldAlphaBase, shieldData, hasNormalRelief);
 
+        // 外缘发光：放在最后，船体外侧那一半要用模板取反
+        if (hasEdgeGlow) {
+            renderEdgeGlow(ship, shieldData, spreadLevel, combinedShieldAlpha);
+        }
+
         // 清理OpenGL状态
         GL11.glDisable(GL11.GL_STENCIL_TEST);
         GL11.glStencilFunc(GL11.GL_ALWAYS, 0, 255);
         GL11.glEnable(GL11.GL_DEPTH_TEST);
         GL11.glPopAttrib();
+    }
+
+    /**
+     * 护盾着色器的扩散波和受击输出预乘颜色（rgb 已乘覆盖度，alpha 是覆盖度），
+     * 这样同一个像素既能给浅色船体染色，又能在深色船体上加光。
+     * 固定管线回退时 glColor 是普通颜色，仍用普通混合。
+     */
+    private void applyShieldBlend() {
+        if (shaderInitialized) {
+            GL11.glBlendFunc(GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        }
     }
 
     private void renderHitEffects(ShipAPI ship, SpriteAPI shield, SpriteAPI hitFx, float combinedShieldAlphaBase,
@@ -1512,7 +1857,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         GL11.glTranslatef(ship.getLocation().x, ship.getLocation().y, 0.0f);
         GL11.glRotatef(ship.getFacing(), 0.0f, 0.0f, 1.0f);
         GL11.glEnable(GL11.GL_BLEND);
-        GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        applyShieldBlend();
 
         if (shaderInitialized && normalUniformsAvailable) {
             GL20.glUniform4f(uniform[7], hasNormalRelief ? 1.0f : 0.0f, HIT_NORMAL_RELIEF_STRENGTH, 0.0f, 0.0f);
@@ -1586,6 +1931,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                 + ", glsl=" + (GLContext.getCapabilities().OpenGL20 ? GL11.glGetString(GL20.GL_SHADING_LANGUAGE_VERSION) : "unsupported")
                 + ", shadersEnabled=" + FilmShieldSettings.enableShaders
                 + ", normalRelief=" + FilmShieldSettings.enableNormalRelief
+                + ", edgeGlow=" + FilmShieldSettings.enableEdgeGlow
                 + ", buffersAllowed=" + ShaderLib.areBuffersAllowed()
                 + ", stencilBits=" + GL11.glGetInteger(GL11.GL_STENCIL_BITS));
     }
