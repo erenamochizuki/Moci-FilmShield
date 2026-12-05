@@ -1,7 +1,7 @@
 package org.moci.filmshield.core;
 import com.fs.starfarer.api.combat.*;
 
-/** Since 1.3.0. Developer compatibility switch, hidden everywhere (hidden and hiddenEverywhere in hull_mods.csv):
+/** Since beta 1.3.0. Developer compatibility switch, hidden everywhere (hidden and hiddenEverywhere in hull_mods.csv):
  * players never see or install it. Other mods add it through builtInMods, a variant or addPermaMod; the ship then
  * skips every film shield participant and keeps its native shield untouched. On a station it also covers the modules.
  * Detection is by ID in {@link org.moci.filmshield.api.FilmShield#isDisabled}. */

@@ -10,7 +10,7 @@ import org.moci.filmshield.ui.FilmShieldUI;
 public final class FilmShield {
     public static final int API_VERSION=1;
     public static final String MOD_ID="moci_filmshield";
-    /** Since 1.3.0. A ship carrying this hullmod skips every film shield participant; on a station it covers its modules.
+    /** Since beta 1.3.0. A ship carrying this hullmod skips every film shield participant; on a station it covers its modules.
      * The hullmod is hidden everywhere; other mods add it through builtInMods, a variant or addPermaMod. */
     public static final String DISABLE_HULLMOD_ID="filmshield_disable";
     private static final int MAX_PARENT_DEPTH=16;
@@ -27,7 +27,7 @@ public final class FilmShield {
         ShipVariantAPI variant=ship.getVariant();
         return variant!=null&&variant.getSuppressedMods()!=null&&variant.getSuppressedMods().contains(id);
     }
-    /** Since 1.3.0. True when this ship or a parent station has a non-suppressed {@link #DISABLE_HULLMOD_ID}.
+    /** Since beta 1.3.0. True when this ship or a parent station has a non-suppressed {@link #DISABLE_HULLMOD_ID}.
      * Detection uses the ID only, so other mods may add the hullmod from code or as a built-in. */
     public static boolean isDisabled(ShipAPI ship) {
         for(int depth=0;ship!=null&&depth<MAX_PARENT_DEPTH;depth++) {
@@ -39,7 +39,7 @@ public final class FilmShield {
         }
         return false;
     }
-    /** Since 1.3.0. First non-suppressed local FilmShieldProvider, ignoring the disable switch. Null means none. */
+    /** Since beta 1.3.0. First non-suppressed local FilmShieldProvider, ignoring the disable switch. Null means none. */
     public static String getLocalProviderHullmodId(ShipAPI ship) {
         if(ship==null) return null;
         Collection<String> ids=hullmods(ship);
@@ -69,7 +69,7 @@ public final class FilmShield {
     }
     /** Returns null for a nonselected bound profile (including every bound profile on a disabled ship).
      * Unbound calls retain strict legacy ownership; on a disabled ship they get an inert controller with no listener.
-     * Since 1.3.0 a native-shield profile on a ship without ShieldAPI logs a warning and returns an inert controller
+     * Since beta 1.3.0 a native-shield profile on a ship without ShieldAPI logs a warning and returns an inert controller
      * (no listener, no ownership) instead of throwing. */
     public static FilmShieldController attach(ShipAPI ship, ShieldProfile profile) {
         if(ship==null||profile==null) throw new IllegalArgumentException("Ship and profile are required");
@@ -105,7 +105,7 @@ public final class FilmShield {
         ship.setCustomData(CONTROLLER_KEY,controller);
     }
     /** Visual-only extension for an independent shield implementation. Existing owners are never replaced.
-     * Since 1.3.0 a disabled ship ignores the registration. */
+     * Since beta 1.3.0 a disabled ship ignores the registration. */
     public static void registerVisual(ShipAPI ship,ShieldVisual visual) {
         if(ship==null||visual==null) throw new IllegalArgumentException("Ship and visual are required");
         if(isDisabled(ship)) return;
