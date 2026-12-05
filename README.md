@@ -2,7 +2,7 @@
 
 源码仓库：[erenamochizuki/Moci-FilmShield](https://github.com/erenamochizuki/Moci-FilmShield)。
 
-独立 mod ID：`moci_filmshield`；版本：1.0.0（正式版）；API 主版本：1。1.0.0 之前发布的 1.1.0～1.4.0 都是测试版，版本号只作历史记录。目标环境为 **Starsector 0.98 / Java 17**。
+独立 mod ID：`moci_filmshield`；版本：1.0.0（正式版）；API 主版本：1。目标环境为 **Starsector 0.98 / Java 17**。
 
 怎么用请先看 [使用说明.md](使用说明.md)（玩家安装与设置、mod 作者三种接入方式）；让 AI 助手接入或修改本前置时，让它读 [AGENTS.md](AGENTS.md)。多个贴膜盾同时安装时的优先规则和更细的兼容行为见 [接入与兼容说明.md](接入与兼容说明.md)。这三份文件都随游戏用发布包提供。
 
@@ -26,7 +26,7 @@
 
 IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项目和 `MociShipPack` 工件。工件布局只保留 `moci` 模块编译输出，不要添加前置依赖的解压内容。旧配置曾把前置类编译到本体的 `target/classes`，切换时需要一次 clean；仅重新生成 JAR 不会清除这些旧 class。前置只使用自己的 `build.ps1` 独立生成 `FilmShield.jar`。
 
-运行 `./package.ps1` 构建并生成 `releases/Moci的贴膜盾前置-1.0.0.zip`；已完成构建时可加 `-SkipBuild`。游戏用发布包包含 mod_info.json、jars、data、graphics，以及 README、使用说明、AGENTS.md、接入与兼容说明、验证记录和接入示例。src、tests 随源码仓库提供。
+运行 `./package.ps1` 构建并生成 `releases/Moci的贴膜盾前置-1.0.0.zip`；已完成构建时可加 `-SkipBuild`。游戏用发布包包含 mod_info.json、jars、data、graphics，以及 README、使用说明、AGENTS.md、接入与兼容说明和接入示例。源码、测试和验证记录随源码仓库提供。
 
 ## 接入方式
 
@@ -36,44 +36,42 @@ IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项�
 {"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.0.0"}
 ```
 
-依赖版本写 1.0.0。下文标着“测试版 1.x”的内容，表示该接口或行为最早出现在哪个测试版，1.0.0 全部包含。测试版的版本号比 1.0.0 大，依赖里请不要再写测试版的版本号，否则游戏会提示前置版本不符。
-
 1. **只写舰船数据**：将 `filmshield_surface` 加入 builtInMods。该通用船插隐藏于普通安装列表，不自动加入任何商店或船只；跟随原版护盾开关，要求有原版护盾。
-2. **完整伤害机制**：继承 `FilmShieldHullmod`，或让自己的船插实现 `FilmShieldProvider` 并调用 `FilmShield.attach(ship, profile, hullmodId)`。也可用 `profile.hullmodId(...)` 绑定旧 attach 入口。未选中的船插返回 null，调用方必须判断；不要对它启动额外监听器或 UI。原版模式跟随原版护盾，船上没有原版护盾时只记录警告并跳过；`EXTERNAL` 模式适合没有原版护盾的船，由系统或 AI 调用 `setEnabled`，默认关闭。两种模式都在过载、排幅、相位和死亡时停用。
+2. **完整伤害机制**：继承 `FilmShieldHullmod`，或让自己的船插实现 `FilmShieldProvider` 并调用 `FilmShield.attach(ship, profile, hullmodId)`。也可用 `ShieldProfile.builder(...).hullmodId(...)` 为双参数 `attach` 绑定船插 ID。未选中的船插返回 null，调用方必须判断；不要对它启动额外监听器或 UI。原版模式跟随原版护盾，船上没有原版护盾时只记录警告并跳过；`EXTERNAL` 模式适合没有原版护盾的船，由系统或 AI 调用 `setEnabled`，默认关闭。两种模式都在过载、排幅、相位和死亡时停用。
 3. **只复用视觉**：船插实现 `FilmShieldProvider`，先用 `isSelected` 判断，再创建自己的独立护盾池/结算，并用 `registerVisual(ship, visual, hullmodId)` 注册 `ShieldVisual`；不安装公共伤害监听器。按需提供命中列表、颜色、压力比例、半径、中心和 HUD 文本，并调用 `ensureCombatServices`。
 
 配置应只创建一次；profile.id、modifierId 使用自己 mod 的前缀。同一艘船按 `ShipVariantAPI.getHullMods()` 的顺序，选第一个未被 suppressed 且实现 `FilmShieldProvider` 的船插。它的开关关闭或过载时，不会改用后面的贴膜盾。无本地参与者的模块可继承母舰选择；模块自己的参与者优先于继承。重复调用选中配置复用控制器；未选中者安静跳过。装有未被 suppressed 的 `filmshield_disable`（关闭贴膜盾）的船不选择任何参与者，见下文「关闭贴膜盾兼容开关」。没有绑定船插 ID 的旧式直接 attach/registerVisual 无法推断调用方，仍采用严格的单一所有者检查，冲突会报错；接入船插应迁移至以上带 ID 的入口。ShipAPI 引用仅保存在舰船/战斗生命周期内。
 
 ## 可扩展点与约束
 
-- `ShieldProfile`：控制模式、原版盾角策略、幅能系数、旧版额外破片系数、模块跟随、状态文案、低/高压力颜色、伤害 modifier ID。
+- `ShieldProfile`：控制模式、原版盾角策略、幅能系数、额外破片系数、模块跟随、状态文案、低/高压力颜色、伤害 modifier ID。
 - `FilmShieldProvider` / `FilmShield.getSelectedHullmodId` / `FilmShield.isSelected`：识别参与船插并检查优先级；自有伤害/池/UI 必须先检查再创建。选择与装配列表一起在舰船创建时确定；战斗中动态修改列表应重建舰船，不支持无缝热切换已有监听器。
-- `FilmShield.DISABLE_HULLMOD_ID` / `FilmShield.isDisabled`（测试版 1.3.0）：关闭开关的船插 ID 与判定。开关生效时 `getSelectedHullmodId` 返回 null、`isSelected` 恒为 false。`getLocalProviderHullmodId` 返回不考虑开关的第一个参与船插，只用于说明文字或诊断，不能作为启动伤害、护盾池或 UI 的依据。
+- `FilmShield.DISABLE_HULLMOD_ID` / `FilmShield.isDisabled`：关闭开关的船插 ID 与判定。开关生效时 `getSelectedHullmodId` 返回 null、`isSelected` 恒为 false。`getLocalProviderHullmodId` 返回不考虑开关的第一个参与船插，只用于说明文字或诊断，不能作为启动伤害、护盾池或 UI 的依据。
 - `ShieldHooks`：命中是否接管、最终幅能调整、吸收后的通知；允许其他 mod 接入过滤和附加效果。回调在战斗线程执行，不得抛异常、操作 GL 或递归触发 attach。
 - `ShieldVisual` / `ShieldHit`：独立于伤害实现的展示协议。以后增加默认方法保持源码接入兼容；不能重解释现有方法语义，破坏性变更提升 API 主版本。
 - `FilmShield.registerNormalTextureDataCSV(path)`：按 GraphicsLib texture CSV 格式注册法线备用表，仅取 map=normal；素材 ID 和路径由内容 mod 自己命名。
-- `FilmShield.detach(ship)`：清理伤害/EMP修正、监听器、登记和同 profile 的继承模块；测试版 1.3.2 起不再恢复原版护盾参数。测试版 1.3.3 起不按存活/残骸/移除标记自动调用，显式拆下仍可用。外部纯视觉实现使用 unregisterVisual 并传回原适配器实例。
+- `FilmShield.detach(ship)`：清理伤害/EMP修正、监听器、登记和同 profile 的继承模块；卸载后原版护盾保留当时的参数。控制器在部署预推进期间保留登记，需要拆卸时由调用方显式调用。外部纯视觉实现使用 unregisterVisual 并传回原适配器实例。
 - 幅能按原版护盾受击的规则换算：伤害（含伤害上已挂的各种增减伤与倍率）× 伤害类型的护盾倍率 × 攻击方对该体型的增伤（模块按母舰体型）× 受击舰的“护盾所受伤害”系数（光束、导弹或弹丸，以及按伤害类型）× 攻击方的对护盾增伤 × 护盾所受伤害总系数 × 护盾吸收系数 × profile.fluxPerDamage；原版模式再乘舰体护盾效率，外控模式不读取舰体护盾效率。只作用于船体和装甲的受伤系数不影响贴膜盾。
 - 延续贴膜盾原来的非零残余伤害处理（倍率 0.0001）和已吸收命中的装甲恢复；它不是引擎原生护盾碰撞面，不承诺触发其他 mod 的 shieldHit=true 特殊逻辑。若第三方自有护盾有特殊结算，优先选视觉接口。
 - 护盾溢出、特殊 EMP/碰撞和其他伤害监听器的先后顺序仍需游戏内联调；编译与替身测试不证明所有 mod 组合兼容。
 
-## 原版盾角可选配置（测试版 1.2.0）
+## 原版盾角可选配置
 
 在自己船插的 `ShieldProfile.builder(...)` 链中选择一项：
 
 | 配置 | 行为 |
 |---|---|
-| 不设置，或 `.nativeShieldArc(0f)` | 沿用旧行为，将原版碰撞盾角设为 0 度 |
+| 不设置，或 `.nativeShieldArc(0f)` | 将原版碰撞盾角设为 0 度 |
 | `.preserveNativeShieldArc()` | 初始化和卸载均不写原版盾角，保留舰船及其他 mod 的调整 |
-| `.nativeShieldArc(90f)` | 将原版碰撞盾角设为 90 度；允许有限的 0～360 度数值，测试版 1.3.2 起卸载不回写 |
+| `.nativeShieldArc(90f)` | 将原版碰撞盾角设为 90 度；允许有限的 0～360 度数值，卸载时保留当前盾角 |
 
-这项策略按 profile 独立设置，两种控制模式都适用；继承母舰 profile 的模块沿用同一策略，无原版护盾时无需操作。链中最后一次盾角策略调用生效。该接口始于测试版 1.2.0，依赖写 1.0.0 即可，API 主版本仍为 1；旧接入无需修改，继续使用 0 度。
+这项策略按 profile 独立设置，两种控制模式都适用；继承母舰 profile 的模块沿用同一策略，无原版护盾时无需操作。链中最后一次盾角策略调用生效。
 
 这里配置的是原版碰撞盾角，不是贴膜防御覆盖角。非零原版盾角仍可能先拦截来袭伤害；`shieldHit=true` 的命中由原版结算，公共贴膜监听器跳过它，不重复添加贴膜幅能或吸收效果。未被原版盾拦截的命中仍由贴膜处理。隐藏原版护盾的绘制并不关闭其碰撞。
 
-仅保留盾角不会保留半径和显示。自测试版 测试版 1.4.0 起，外控接入方可选 `.control(ShieldProfile.Control.EXTERNAL).preserveNativeShield()`，使原版盾的角度、半径和外观保持原样；不选仍按旧行为隐藏。显式盾角仍优先。若需完全自管伤害，使用 `registerVisual` 视觉接口。开关、依赖声明和命中分工见 [接入与兼容说明.md](接入与兼容说明.md)。
+仅保留盾角不会保留半径和显示。外控接入方可选 `.control(ShieldProfile.Control.EXTERNAL).preserveNativeShield()`，使原版盾的角度、半径和外观保持原样；默认隐藏原版盾面和边缘。显式盾角仍优先。若需完全自管伤害，使用 `registerVisual` 视觉接口。开关、依赖声明和命中分工见 [接入与兼容说明.md](接入与兼容说明.md)。
 
-## 关闭贴膜盾兼容开关（测试版 1.3.0）
+## 关闭贴膜盾兼容开关
 
 船插 `filmshield_disable`（关闭贴膜盾）让一艘船整个跳过贴膜盾功能，供其他 mod 的护盾、伤害或渲染机制兼容使用。它是给开发者用的，游戏里全隐藏，玩家看不到也装不上。
 
@@ -89,56 +87,26 @@ IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项�
 以下日志默认保留，不依赖开发模式：
 
 - Moci 本体的 [Moci_GNShieldDiag]：每场战斗版本信息；每艘 GN 盾或 GN 力场舰入场时的 registration result=success/failed/disabled/not_selected，包含舰体、实例 ID、阵营、选中船插、监听器、visual、渲染器和 UI 登记。GN 力场没有公共 FilmShieldController 属于正常接入方式，检查 fieldListener 和 visual。services_ready 表示渲染器与对应 UI 登记均已观察到；晚于入场两秒仍缺失时报警。
-- [GN_SHIELD]：原有首帧着色器就绪、重试后就绪、初始化异常、颜色 uniform 缺失日志继续保留。
+- [GN_SHIELD]：记录着色器就绪、初始化异常和颜色 uniform 缺失。
 - [FILMSHIELD_RENDER]：渲染器登记、首次渲染的显卡/OpenGL/GLSL/模板缓冲信息、着色器尝试次数和 uniform 位置；每舰首次可见且激活绘制时记录 path=shader 或 path=fixed_pipeline，路径改变时再记录。舰船离开屏幕或未开盾时没有 ship_render，不应据此认定注册失败。
 - 同一渲染器中的 program_state_mismatch、texture_invalid、stencil_unavailable、VBO/法线缓冲异常各只警告一次；程序和纹理状态最多每战斗秒抽查一次。不会读取并清空其他渲染器的 OpenGL 错误队列。
 - [FILMSHIELD_SHADER]：保留编译/链接错误原文，补充加载路径、实际加载的顶点/片段源码 SHA-256、共享程序复用和失效重编译记录，用于识别旧资源或其他 mod 对同路径资源的覆盖。
 
-遇到整船色块、黑盾或效果消失时，请保留从启动、进入战斗到异常发生后的完整 starsector.log，并注明舰体、敌我、首次出现时机和是否自行恢复。请勿只截取 shader ready：它只证明初始化成功，不证明之后每次绘制都正常。本轮仅增加诊断，不据此认定玩家问题已经修复。
+遇到整船色块、黑盾或效果消失时，请保留从启动、进入战斗到异常发生后的完整 starsector.log，并注明舰体、敌我、首次出现时机和是否自行恢复。请勿只截取 shader ready：它只证明初始化成功，不证明之后每次绘制都正常。
 
-## 1.0.0 正式版
+## 1.0.0 贴膜效果
 
-此前的 1.1.0～1.4.0 均为测试版。本版接口与测试版 1.4.0 相同（API 主版本仍为 1），依赖方把 `mod_info.json` 里的版本改成 1.0.0 即可。
-
-- 贴膜特效重做：常驻扩散改为只向外的单向波（前沿锐利、尾迹渐隐、扫过处点亮六边形网格），每轮由护盾中心蓄光后放出；平时保留一层淡薄膜。颜色随幅能变化。
+- 常驻贴膜以单向波向外扩散（前沿锐利、尾迹渐隐、扫过处点亮六边形网格），每轮由护盾中心蓄光后放出；平时保留一层淡薄膜。颜色随幅能变化。
 - 外缘发光：舰体轮廓外侧一圈柔光、内侧一道贴边细线，宽度按碰撞半径在 2～8 像素之间换算，外扩波经过时边缘增亮。需要 GraphicsLib 允许离屏缓冲；可在 `data/config/filmshield.json` 用 `enableEdgeGlow` 关闭。
-- 受击：修正受击公式的运算优先级错误（原先产生高频噪点）和方形边缘，改为逐渐冷却的白热核心。
+- 命中处显示逐渐冷却的白热核心。
 - 开关盾 0.2 秒淡入淡出；熄灭途中再开盾从当前亮度继续点亮，扩散波接着原进度。
 - 扩散范围包含模块和全部装饰、内置武器（底座、主体、枪管贴图），手臂和大型武器伸得很远的机体也能完整覆盖；被脚本挪到远处藏起来的模块不计入。
-- 模板与轮廓统一按贴图本身的透明度判断，修正选中武器闪光时武器被整块平涂的问题。
+- 模板与轮廓统一按贴图本身的透明度判断，选中武器的闪光也遵循武器贴图轮廓。
 - 着色器全部为 ASCII，按“乘法代替除法、比较距离用平方”的规则改写。
 
-## 测试版 1.3.3 修复
+## Moci 接入
 
-- 注释 `advance` 中按 `!isAlive()`、`isHulk()` 或 `wasRemoved()` 自动注销控制器的判断，避免新舰在部署预推进阶段被误清理，导致敌方贴膜盾与状态 UI 消失。
-- 死亡、残骸、相位、过载和排幅时的护盾生效限制仍由 `isActive()` 保留；显式 `dispose`／`FilmShield.detach` 仍执行清理。
-- API 主版本仍为 1，接入方无需更改接口。构建和 253 项接口替身检查通过；大和遗迹悬舟守卫仍需游戏内复测。
-
-## 测试版 1.3.2 修复
-
-- 拆下贴膜盾（`dispose`／`FilmShield.detach`）不再把原版护盾的弧度、半径、隐藏渲染开关和颜色写回去，只清理伤害修正器、EMP 修正、命中列表、归属登记与监听器。船插在战斗中不会卸下，refit 每次改装配都会重建 `ShipAPI`，所以回写只可能命中已经消失的舰，或者像装配界面预览舰那样「在场但从未入场」的舰：旧行为会让预览舰的 `advance` 立刻判定为死亡并 `dispose`，把弧度写回船体的 360°，于是装配界面属性面板显示 360 而不是贴膜盾实际使用的弧度。
-- 副作用（明确记录）：如果在运行时主动 `detach` 一艘仍在场的舰，贴膜盾改过的原版护盾参数会留在该舰上，需要调用方自行复原。当前库内没有任何代码路径这样做；真要做运行时热拆，正确做法是重建舰船而不是回写参数。
-- 补回抽库时丢失的两项运行时行为。其一：贴膜盾开启期间，原版护盾的朝向被强制指到船尾（`forceFacing(船朝向 + 180°)`）。原版护盾的拦截锥有 1° 下限，把朝向甩到船尾才能保证开盾瞬间不会有漏出的攻击被原版护盾结算掉。其二：护盾开启期间装甲冻结（`init` 存一次快照，`advance` 开头还原、末尾重新快照）。`AdvanceableListener.advance` 跑在碰撞与伤害之前，末尾快照一定是受损前的值，净效果是「盾开着装甲不掉」。两项都不是 1.3.2 新引入的规则，而是抽库重构时被丢掉的旧实现。
-- 近战武器发出的瞬时命中按全额伤害结算。判据是 `DamageAPI.isDps()` 而不是「来源是不是光束」：近战把 `BeamAPI` 当伤害来源传给 `CombatEngine.applyDamage`，但引擎建出的是 `isDps=false` 的瞬时伤害，`dpsDuration` 恒为 0。按光束判据处理会把它乘成 0，等于贴膜盾对近战完全不吸收。
-- 着色器颜色 uniform（`lowColor`／`highColor`）取不到时只记一条 `[GN_SHIELD] color uniforms unavailable` 警告，不参与初始化成败判定：颜色缺失最多让盾变黑，不该让整条着色器路径退回固定管线。
-
-## 测试版 1.3.1 修复
-
-- 着色器改为在渲染器第一帧就初始化。之前 `ensureShaderInitializedFromRender` 先累加计时器再比较，连第一次尝试也要先攒满 1 秒，于是开盾后的头 1 秒走无着色器回退路径：模板缓冲写船体轮廓再实色填充，表现为整艘船被一块纯色实心色块盖住。现在首帧立即尝试一次，失败才回到原来的 1 秒节流重试；成功时记录 `[GN_SHIELD] shader ready (first render frame)`，首帧失败记录一条 WARN。
-- 该问题与开关、与 Moci 侧用法无关：渲染器是全局图层插件，从战斗开始就每帧绘制，所以「进战斗后等几秒再开盾」或「出问题后原地等几秒（暂停也算）」都会自行恢复。1.3.1 之后不再有这段空窗。
-- 无 OpenGL 2.0 或 `enableShaders=false` 时仍走原来的固定管线回退，行为不变。
-
-## 测试版 1.3.0 修复
-
-对照抽离前的 Moci 实现复查后修正：
-
-- 原版模式的 profile 遇到没有原版护盾的船（例如护盾先被其他船插移除）时，不再在舰船创建阶段抛异常，改为记录一条 `[FILMSHIELD]` 警告，并返回不起作用的控制器（无监听器、不登记、不能开启）。没有原版护盾的设计仍应使用 `EXTERNAL`。
-- 着色器程序改为进程内共享，只编译一次。引擎在战斗结束时不会调用图层插件的 `cleanup`，之前每场战斗都会遗留一个着色器程序。
-- 停用（受损待修）的武器不再参与贴膜遮罩，与抽离前的 Moci 渲染一致。
-
-## Moci 迁移边界
-
-Moci 保留船插 ID `Moci_GNShield`、原有 moci_ms 安装限制、专属文本/数值和旧 Java 入口。GN 护盾脚本、HUD、渲染器成为兼容入口；GN 力场防御的独立护盾池/专属 UI 仍在 Moci，通过 ShieldVisual 共用前置渲染器。旧的近战瞬时伤害、硬幅能修复保留在新核心。
+Moci 保留船插 ID `Moci_GNShield`、原有 moci_ms 安装限制、专属文本/数值和旧 Java 入口。GN 护盾脚本、HUD、渲染器成为兼容入口；GN 力场防御的独立护盾池/专属 UI 仍在 Moci，通过 ShieldVisual 共用前置渲染器。瞬时近战命中按单次伤害结算。
 
 本家的 GN 护盾与 GN 力场都参与列表优先选择。维克多重工当前沿用本家的 `Moci_GNShield`，不是第二套护盾；其插件已直接调用前置注册自己的法线表，并显式声明前置依赖。如果以后独立出维克多船插，按上述接口接入即可参与同一选择。
 
@@ -162,10 +130,8 @@ Moci 的旧贴图仍被灵能辉光等内容引用，保留这些资源与旧设
 - 若红条独立 GN 力场也使用旧渲染器，用 ShieldVisual 适配该力场；不要简单删除仍被其他功能引用的旧类/贴图。
 - 颜色和法线表可由红条自己配置，不再复制公共 GLSL/渲染源码。独立外控例子见 examples/ExternalControl.java.txt。
 
-本次没有修改或发布红条参考包，也没有宣称红条完成实机迁移。
-
 ## 验证与实机验收
 
-自动检查见 VALIDATION.md。合约测试只用游戏接口替身，运行 classpath 排除 Moci/BoxUtil/MagicLib/LunaLib，覆盖独立加载、开关、瞬时近战、光束、模块、冲突、清理、关闭贴膜盾开关和船插表数据。
+自动检查见[源码仓库的验证记录](https://github.com/erenamochizuki/Moci-FilmShield/blob/main/VALIDATION.md)。合约测试只用游戏接口替身，运行 classpath 排除 Moci/BoxUtil/MagicLib/LunaLib，覆盖独立加载、开关、瞬时近战、光束、模块、冲突、清理、关闭贴膜盾开关和船插表数据。
 
-实机至少验收：仅前置+依赖加载；Moci GN 与 GN 力场同场；不同颜色的第三方护盾同场；盾开关/排幅/过载/模块脱离/死亡；近战、连续光束、导弹和爆炸；装配界面与连续多场战斗；无着色器/无法线模式；战术地图、HUD隐藏、各缩放比例；关闭贴膜盾开关（装配界面与图鉴中不可见、普通舰船、空间站母舰与单个模块、与目标兼容 mod 同场）；旧存档载入。尚未运行这些实机项目。
+实机至少验收：仅前置+依赖加载；Moci GN 与 GN 力场同场；不同颜色的第三方护盾同场；盾开关/排幅/过载/模块脱离/死亡；近战、连续光束、导弹和爆炸；装配界面与连续多场战斗；无着色器/无法线模式；战术地图、HUD隐藏、各缩放比例；关闭贴膜盾开关（装配界面与图鉴中不可见、普通舰船、空间站母舰与单个模块、与目标兼容 mod 同场）；旧存档载入。已验证的场景和环境见仓库中的验证记录。

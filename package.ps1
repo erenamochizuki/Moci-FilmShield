@@ -5,7 +5,7 @@ $modInfo=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'mod_info.json') -Raw
 $stage=Join-Path $PSScriptRoot ('target/package-'+[guid]::NewGuid().ToString('N'))
 $modRoot=Join-Path $stage $modInfo.name
 New-Item -ItemType Directory -Path (Join-Path $modRoot 'jars') -Force | Out-Null
-foreach($name in @('mod_info.json','data','graphics','examples','README.md','使用说明.md','AGENTS.md','接入与兼容说明.md','VALIDATION.md')) {
+foreach($name in @('mod_info.json','data','graphics','examples','README.md','使用说明.md','AGENTS.md','接入与兼容说明.md')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $modRoot -Recurse -Force
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'jars/FilmShield.jar') -Destination (Join-Path $modRoot 'jars/FilmShield.jar') -Force
