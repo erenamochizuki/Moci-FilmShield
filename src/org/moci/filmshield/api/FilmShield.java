@@ -126,7 +126,13 @@ public final class FilmShield {
         FilmShieldController controller=find(ship);
         if(controller!=null) controller.dispose();
     }
+    /**
+     * 只移除登记。由 FilmShieldController.dispose 调用；外部误把它当拆卸用时（控制器还没拆），
+     * 改走完整的 dispose，否则伤害监听器会留在船上继续吸收，之后再 attach 会重复吸收同一次命中。
+     * 拆卸请用 {@link #detach(ShipAPI)}。
+     */
     public static void release(FilmShieldController controller) {
+        if(!controller.isDisposed()) { controller.dispose(); return; }
         ShipAPI ship=controller.getShip();
         if(find(ship)==controller) ship.removeCustomData(CONTROLLER_KEY);
         unregisterVisual(ship,controller);

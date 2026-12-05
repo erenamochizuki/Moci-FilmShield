@@ -1,7 +1,9 @@
 package org.moci.filmshield.ui;
 
 import java.awt.Color;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.GameState;
@@ -37,6 +39,11 @@ public class FilmShieldUI extends BaseEveryFrameCombatPlugin {
     // LazyFont 字體
     private static LazyFont labelFont = null;
     private static boolean fontInitialized = false;
+    // 每个字符一个文字对象，整个进程共享复用。LazyFont 的文字对象构造时会 glGenBuffers 申请 GL 缓冲，
+    // 原先每帧、每艘船、每个字符都新建且不 dispose，只能靠终结器回收，大战时卡顿、显存上涨。
+    // 字符种类有限（状态文字就那几个字），缓存不会无限增长；字号固定为字体基准高度。
+    private static final Map<Character, LazyFont.DrawableString> GLYPHS = new HashMap<>();
+    private static final Map<Character, Float> GLYPH_WIDTHS = new HashMap<>();
     
     public static void register() {
         CombatEngineAPI engine = Global.getCombatEngine();
@@ -202,7 +209,9 @@ public class FilmShieldUI extends BaseEveryFrameCombatPlugin {
         try {
             labelFont = LazyFont.loadFont("graphics/fonts/victor10.fnt");
         } catch (FontException e) {
+            // 字体缺失时只是不画状态文字，指示方块照常；原先连日志都没有
             labelFont = null;
+            Global.getLogger(FilmShieldUI.class).warn("[FILMSHIELD_UI] HUD font failed to load; status text disabled", e);
         }
     }
     
@@ -312,12 +321,19 @@ public class FilmShieldUI extends BaseEveryFrameCombatPlugin {
         float charY = y + fontSize;
         
         for (int i = 0; i < text.length(); i++) {
-            String ch = text.substring(i, i + 1);
-            LazyFont.DrawableString drawable = labelFont.createText(ch, textColor, fontSize);
-            drawable.setAnchor(LazyFont.TextAnchor.TOP_LEFT);
+            char c = text.charAt(i);
+            LazyFont.DrawableString drawable = GLYPHS.get(c);
+            if (drawable == null) {
+                String ch = String.valueOf(c);
+                drawable = labelFont.createText(ch, textColor, fontSize);
+                drawable.setAnchor(LazyFont.TextAnchor.TOP_LEFT);
+                GLYPHS.put(c, drawable);
+                GLYPH_WIDTHS.put(c, labelFont.calcWidth(ch, fontSize));
+            } else {
+                drawable.setBaseColor(textColor); // 颜色相同时 LazyFont 内部直接返回，不会重建
+            }
             drawable.draw(charX, charY);
-            float charWidth = labelFont.calcWidth(ch, fontSize);
-            charX += charWidth * 0.8f;
+            charX += GLYPH_WIDTHS.get(c) * 0.8f;
         }
         
         GL11.glPopMatrix();

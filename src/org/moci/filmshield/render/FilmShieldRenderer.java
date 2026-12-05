@@ -92,9 +92,23 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     // 浮点数比较的精度阈值
     private static final float UNIFORM_EPSILON = 0.0001f;
 
+    // 模板编号轮换：每艘船用自己的编号（1..255）写模板、按编号比较，整帧只在第一艘船前清一次模板缓冲，
+    // 用满 255 个编号才再清。原先每艘船都清一次整屏模板（D24S8 下往往不能快速清除）。
+    private int stencilRef = 0;
+    // render() 开头查一次当前帧缓冲绑定，两个离屏绘制结束后都绑回它，不再每艘船各 glGetInteger 一次
+    // （glGet 会让驱动线程同步等待）。
+    private int outerFramebuffer = 0;
+    // 当前帧缓冲有没有模板位：没有时模板测试恒通过，贴膜会画成实心方块，整帧跳过。只在帧缓冲绑定变化时重查。
+    private int stencilCheckedFramebuffer = Integer.MIN_VALUE;
+    private boolean stencilAvailable = true;
+
+    // 以下 GL 资源尺寸固定，整个游戏进程共享、第一次用到时创建、只建一次（和着色器程序一样）。
+    // 原因：每场战斗新建一个渲染器实例，而引擎在战斗结束时只清空实体列表、不调用插件的 cleanup
+    // （0.98a CombatEngine.destroyInstance；cleanup 只在实体过期被移除时调用，本插件 isExpired 恒为 false），
+    // 放在实例上会每场战斗泄漏一套（约 2MB 显存、5 个 GL 对象）。同一时间只有一个战斗引擎，共享是安全的。
     // GPU优化：VBO系统，预计算顶点数据
-    private int shieldQuadVBO = -1; // 顶点缓冲对象ID
-    private boolean vboInitialized = false; // VBO初始化标志
+    private static int shieldQuadVBO = -1; // 顶点缓冲对象ID
+    private static boolean vboInitialized = false; // VBO初始化标志
     private static final int VERTICES_PER_QUAD = 4; // 每个四边形4个顶点
     private static final int FLOATS_PER_VERTEX = 4; // 每个顶点4个float (x, y, u, v)
 
@@ -105,13 +119,22 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private static final int NORMAL_PASS_TEXTURE_SIZE = 512;
     private static final float NORMAL_RELIEF_STRENGTH = 3f;
     private static final float HIT_NORMAL_RELIEF_STRENGTH = 5f;
-    private static final float NORMAL_LIGHT_DIR_X = 0.35f;
-    private static final float NORMAL_LIGHT_DIR_Y = -0.75f;
-    private static final float NORMAL_LIGHT_DIR_Z = 0.75f;
-    private int normalCompositeTexture = -1;
-    private int normalCompositeBuffer = -1;
-    private boolean normalCompositeInitialized = false;
-    private int flatNormalTexture = -1;
+    // 法线起伏的光照方向，在这里归一化好再传给着色器（原先着色器每个像素都 normalize 一次这个常量）
+    private static final float NORMAL_LIGHT_RAW_X = 0.35f;
+    private static final float NORMAL_LIGHT_RAW_Y = -0.75f;
+    private static final float NORMAL_LIGHT_RAW_Z = 0.75f;
+    private static final float NORMAL_LIGHT_INV_LEN = (float) (1.0 / Math.sqrt(
+            NORMAL_LIGHT_RAW_X * NORMAL_LIGHT_RAW_X + NORMAL_LIGHT_RAW_Y * NORMAL_LIGHT_RAW_Y + NORMAL_LIGHT_RAW_Z * NORMAL_LIGHT_RAW_Z));
+    private static final float NORMAL_LIGHT_DIR_X = NORMAL_LIGHT_RAW_X * NORMAL_LIGHT_INV_LEN;
+    private static final float NORMAL_LIGHT_DIR_Y = NORMAL_LIGHT_RAW_Y * NORMAL_LIGHT_INV_LEN;
+    private static final float NORMAL_LIGHT_DIR_Z = NORMAL_LIGHT_RAW_Z * NORMAL_LIGHT_INV_LEN;
+    private static final float INV_255 = 1f / 255f; // 颜色分量换算到 0..1
+    // 进程内共享，见上方 shieldQuadVBO 处的说明
+    private static int normalCompositeTexture = -1;
+    private static int normalCompositeBuffer = -1;
+    private static boolean normalCompositeInitialized = false;
+    private static boolean normalCompositeFailed = false; // 建失败后本进程不再重试
+    private static int flatNormalTexture = -1;
 
     // 外缘发光：把船体轮廓（和模板同一套透明度阈值）画进一张贴图，着色器在轮廓边缘采样出柔光
     private static final int SILHOUETTE_TEXTURE_SIZE = 512;
@@ -124,10 +147,13 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private static final float EDGE_GLOW_WIDTH_PER_RADIUS =
             (EDGE_GLOW_MAX_WIDTH - EDGE_GLOW_MIN_WIDTH) / (EDGE_GLOW_MAX_RADIUS - EDGE_GLOW_MIN_RADIUS); // 编译期常量
     private static final float EDGE_GLOW_STRENGTH = 0.8f; // 外缘发光亮度
-    private int silhouetteTexture = -1;
-    private int silhouetteBuffer = -1;
-    private boolean silhouetteInitialized = false;
-    private boolean silhouetteFailed = false; // 建失败后本场不再重试
+    private static final float INV_HIT_UV_SCALE = 1f / 256f; // 受击坐标传给着色器前的缩放（与着色器里的 256 对应）
+    private static final float EDGE_GLOW_QUAD_MARGIN = 1.25f; // 外缘发光方块比“最远点 + 发光宽度”多留的倍数
+    // 进程内共享，见上方 shieldQuadVBO 处的说明
+    private static int silhouetteTexture = -1;
+    private static int silhouetteBuffer = -1;
+    private static boolean silhouetteInitialized = false;
+    private static boolean silhouetteFailed = false; // 建失败后本进程不再重试
     private boolean rimUniformAvailable = false;
 
     // 着色器文件路径
@@ -142,6 +168,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private static final Map<String, SpriteAPI> registeredFallbackNormalSprites = new HashMap<String, SpriteAPI>(); // 已注册的备用法线贴图，避免重复加载
     private static final Set<String> registeredFallbackNormalCsvs = new HashSet<String>(); // 已注册过的备用法线CSV，避免重复解析
     private static final float SPREAD_RADIUS_REFERENCE = 120f; // 护盾半径修正的基准值，半径接近它时按基础周期播放
+    private static final float INV_SPREAD_RADIUS_REFERENCE = 1f / SPREAD_RADIUS_REFERENCE; // 编译期常量
     private static final float SPREAD_RADIUS_EXPONENT = 0.45f; // 护盾半径对扩散周期的影响指数，值越大大船扩散越慢
     private static final float SPREAD_CYCLE_MIN = 6.5f; // 扩散完整往返周期的最小秒数，防止小船扩散过快
     private static final float SPREAD_CYCLE_MAX = 12.5f; // 扩散完整往返周期的最大秒数，防止大船扩散过慢
@@ -301,18 +328,13 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
 
     @Override
     public void cleanup() {
-        // 清理VBO资源，防止内存泄漏
-        if (vboInitialized && shieldQuadVBO != -1) {
-            GL15.glDeleteBuffers(shieldQuadVBO);
-            shieldQuadVBO = -1;
-            vboInitialized = false;
-        }
-        cleanupNormalResources();
-        cleanupSilhouetteResources();
-        // 共享着色器程序跨战斗复用，不在单个渲染器清理时删除
+        // VBO、法线与轮廓的贴图和离屏缓冲、着色器程序都是进程内共享的，跨战斗复用，不在单个渲染器清理时删除
         renderableShieldShips.clear();
         shieldSpreadProgress.clear();
         spreadRadiusCache.clear();
+        silhouetteExtentCache.clear();
+        normalRetryAt.clear();
+        clampReportedShips.clear();
         shieldFade.clear();
         reportedRenderPaths.clear();
         diagnosticWarnings.clear();
@@ -350,7 +372,8 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                 continue;
             }
 
-            if (!ship.isStationModule()) {
+            // 模块一般跟着母舰的模板一起画；母舰没有贴膜盾、模块自己装了的，单独当作一艘船画
+            if (!ship.isStationModule() || !hasFilmParent(ship)) {
                 renderableShieldShips.add(ship);
             }
 
@@ -367,7 +390,9 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             visibleShieldShipsThisFrame.add(ship);
 
             // 每帧算一次扩散半径（要遍历全部武器），渲染时直接读缓存
-            spreadRadiusCache.put(ship, computeSpreadRadius(ship));
+            float extent = computeSilhouetteExtent(ship);
+            silhouetteExtentCache.put(ship, extent);
+            spreadRadiusCache.put(ship, computeSpreadRadius(ship, extent));
             Float progressObj = shieldSpreadProgress.get(ship);
             float progress = progressObj != null ? progressObj : 0f;
             // 统一存储0..1的进度，便于按舰体级别和半径灵活调整周期。
@@ -382,6 +407,8 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         shieldFade.keySet().retainAll(visibleShieldShipsThisFrame);
         shieldSpreadProgress.keySet().retainAll(visibleShieldShipsThisFrame);
         spreadRadiusCache.keySet().retainAll(visibleShieldShipsThisFrame);
+        silhouetteExtentCache.keySet().retainAll(visibleShieldShipsThisFrame);
+        normalRetryAt.keySet().retainAll(visibleShieldShipsThisFrame);
     }
 
     private static final float SHIELD_FADE_TIME = 0.2f; // 开盾点亮、关盾熄灭的时长（秒）
@@ -399,6 +426,10 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     }
 
     private boolean hasGNShield(ShipAPI ship) { return FilmShield.visual(ship)!=null; }
+    private boolean hasFilmParent(ShipAPI module) {
+        ShipAPI parent=module.getParentStation();
+        return parent!=null&&parent.isAlive()&&!parent.isHulk()&&hasGNShield(parent);
+    }
     private boolean isShieldActive(ShipAPI ship) {
         ShieldVisual visual=FilmShield.visual(ship);
         return visual!=null&&visual.isActive()&&!ship.isPhased();
@@ -421,27 +452,42 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private static final float SPREAD_EXTENT_MAX_MULT = 2.5f; // 扩散半径最多取标准公式的倍数
     private static final float MODULE_ATTACH_SLACK = 50f; // 判断模块是否挂在母舰上时多给的余量
     private final Map<ShipAPI, Float> spreadRadiusCache = new HashMap<>(); // 本帧算好的扩散半径
+    private final Map<ShipAPI, Float> silhouetteExtentCache = new HashMap<>(); // 本帧算好的轮廓最远点（离护盾中心）
+    private final Map<ShipAPI, Float> normalRetryAt = new HashMap<>(); // 没有法线可画的船，下次再试的时间
+    private final Set<ShipAPI> clampReportedShips = new HashSet<>(); // 已记过扩散半径截断日志的船
+    private static final float NORMAL_RETRY_INTERVAL = 2f;
 
     private float getSpreadRadius(ShipAPI ship) {
         Float cached = spreadRadiusCache.get(ship);
-        return cached != null ? cached : computeSpreadRadius(ship);
+        return cached != null ? cached : computeSpreadRadius(ship, getCachedSilhouetteExtent(ship));
+    }
+
+    private float getCachedSilhouetteExtent(ShipAPI ship) {
+        Float cached = silhouetteExtentCache.get(ship);
+        return cached != null ? cached : computeSilhouetteExtent(ship);
+    }
+
+    private static float computeSilhouetteExtent(ShipAPI ship) {
+        ShieldVisual visual = FilmShield.visual(ship);
+        Vector2f center = visual == null ? ship.getLocation() : visual.getCenter(ship);
+        return getSilhouetteExtent(ship, center);
     }
 
     // 扩散半径取两者较大：护盾视觉半径的标准公式（原版护盾优先，独立GN力场退回碰撞半径），
     // 以及舰体轮廓离护盾中心最远点的距离。后者把模块和全部武器（装饰、内置都在 getAllWeapons 里）算进去，
     // 让手臂、大型武器伸出去很远的机体（如夜莺 Moci_MSN_04_2）也能被波扫到、不被绘制范围裁掉。
-    private float computeSpreadRadius(ShipAPI ship) {
+    private float computeSpreadRadius(ShipAPI ship, float extent) {
         ShieldVisual visual=FilmShield.visual(ship);
         float radius=visual==null?ship.getCollisionRadius():visual.getRadius(ship);
         float standard=radius*SPREAD_RADIUS_MULT+SPREAD_RADIUS_PADDING;
-        Vector2f center=visual==null?ship.getLocation():visual.getCenter(ship);
-        float extent=getSilhouetteExtent(ship,center);
         float wanted=Math.max(standard,extent*SPREAD_EXTENT_MULT+SPREAD_EXTENT_PADDING);
         float limit=standard*SPREAD_EXTENT_MAX_MULT;
         if(wanted>limit) {
-            // 兜底：绘制范围过大会让轮廓贴图分辨率塌掉（外缘发光铺满整船），截断并记一次日志便于查是哪艘船
-            diagnosticWarning("spread_radius_clamped:"+ship.getHullSpec().getHullId(),"spread radius "+wanted
-                    +" clamped to "+limit+" (standard="+standard+", extent="+extent+"); "+shipIdentity(ship),null);
+            // 兜底：绘制范围过大会让轮廓贴图分辨率塌掉（外缘发光铺满整船），截断并记一次日志便于查是哪艘船。
+            // 每艘船只在第一次截断时拼日志字符串，之后每帧不再拼接（shipIdentity 还要遍历船插）。
+            if(clampReportedShips.add(ship))
+                diagnosticWarning("spread_radius_clamped:"+ship.getHullSpec().getHullId(),"spread radius "+wanted
+                        +" clamped to "+limit+" (standard="+standard+", extent="+extent+"); "+shipIdentity(ship),null);
             wanted=limit;
         }
         return Math.max(1f,wanted);
@@ -511,7 +557,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         float radius = getSpreadRadius(ship);
         float baseCycle = getBaseSpreadCycleTime(ship); // 当前舰体级别对应的基础周期
         // 大护盾适度拉长周期，缩小不同尺寸舰船在世界空间里的扩散速度差异。
-        float radiusScale = (float) Math.pow(radius / SPREAD_RADIUS_REFERENCE, SPREAD_RADIUS_EXPONENT); // 半径修正系数
+        float radiusScale = (float) Math.pow(radius * INV_SPREAD_RADIUS_REFERENCE, SPREAD_RADIUS_EXPONENT); // 半径修正系数
         float cycleTime = baseCycle * radiusScale; // 修正后的完整往返周期
         return Math.max(SPREAD_CYCLE_MIN, Math.min(SPREAD_CYCLE_MAX, cycleTime));
     }
@@ -520,11 +566,13 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         final Vector2f center; // 护盾渲染中心
         final float renderSize; // 护盾外层quad边长
         final float spreadRadius; // shader实际用于推进扩散的护盾半径
+        final float silhouetteExtent; // 轮廓最远点离护盾中心的距离，外缘发光只画到这附近
 
-        ShieldRenderData(Vector2f center, float renderSize, float spreadRadius) {
+        ShieldRenderData(Vector2f center, float renderSize, float spreadRadius, float silhouetteExtent) {
             this.center = center;
             this.renderSize = renderSize;
             this.spreadRadius = spreadRadius;
+            this.silhouetteExtent = silhouetteExtent;
         }
     }
 
@@ -542,7 +590,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         // 外层quad按护盾直径构建，只额外留少量边距给羽化和法线起伏。
         float renderSize = Math.max(512f, spreadRadius * 2f + offsetDistance * 2f);
         renderSize *= 1.1f;
-        return new ShieldRenderData(shieldCenter, renderSize, spreadRadius);
+        return new ShieldRenderData(shieldCenter, renderSize, spreadRadius, getCachedSilhouetteExtent(ship));
     }
 
     private Vector2f computeShieldCenterRelativeToShip(ShipAPI ship, Vector2f shieldCenter) {
@@ -598,28 +646,23 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         if (!shaderInitialized)
             return;
 
-        try {
-            // 触发首次绑定，初始化纹理单元
-            bindShaderOptimized();
+        // 触发首次绑定，初始化纹理单元
+        bindShaderOptimized();
 
-            // 设置一些默认uniform值，让GPU预热着色器
-            if (shaderStateInitialized) {
-                GL20.glUniform1f(uniform[2], 0.0f); // type
-                GL20.glUniform4f(uniform[3], 0.0f, 256.0f, 256.0f, 1.0f); // state
-                GL20.glUniform3f(uniform[4], 0.2f, 0.4f, 1.0f); // gnColor
-                GL20.glUniform1f(uniform[5], 0.0f); // fluxLevel
-                if (normalUniformsAvailable) {
-                    GL20.glUniform4f(uniform[7], 0.0f, NORMAL_RELIEF_STRENGTH, 0.0f, 0.0f); // normalCtrl
-                    GL20.glUniform3f(uniform[8], NORMAL_LIGHT_DIR_X, NORMAL_LIGHT_DIR_Y, NORMAL_LIGHT_DIR_Z); // normalLightDir
-                }
+        // 设置一些默认uniform值，让GPU预热着色器
+        if (shaderStateInitialized) {
+            GL20.glUniform1f(uniform[2], 0.0f); // type
+            GL20.glUniform4f(uniform[3], 0.0f, 256.0f, 256.0f, 1.0f); // state
+            GL20.glUniform3f(uniform[4], 0.2f, 0.4f, 1.0f); // gnColor
+            GL20.glUniform1f(uniform[5], 0.0f); // fluxLevel
+            if (normalUniformsAvailable) {
+                GL20.glUniform4f(uniform[7], 0.0f, NORMAL_RELIEF_STRENGTH, 0.0f, 0.0f); // normalCtrl
+                GL20.glUniform3f(uniform[8], NORMAL_LIGHT_DIR_X, NORMAL_LIGHT_DIR_Y, NORMAL_LIGHT_DIR_Z); // normalLightDir
             }
-
-            // 解绑
-            unbindShader();
-
-        } catch (Exception e) {
-            diagnosticWarning("warmup_exception", "shader warmup exception; program=" + shader, e);
         }
+
+        // 解绑
+        unbindShader();
     }
 
     private float calculateTotalShipSize(ShipAPI ship) {
@@ -706,7 +749,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
 
         if (ship.getChildModulesCopy() != null) {
             for (ShipAPI module : ship.getChildModulesCopy()) {
-                if (module.getSpriteAPI() != null && isModuleAttached(ship, module)) {
+                if (module.getSpriteAPI() != null && module.isAlive() && !module.isHulk() && isModuleAttached(ship, module)) {
                     int textureId = module.getSpriteAPI().getTextureId();
 
                     ArrayList<ShipAPI> moduleList = modulesByTexture.get(textureId);
@@ -751,38 +794,37 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private void initShieldQuadVBO() {
         if (vboInitialized)
             return;
-
-        try {
-            // 创建标准化的四边形顶点数据 (位置 + 纹理坐标)
-            // 格式：每个顶点 = (x, y, u, v)
-            float[] quadVertices = {
-                    // 左下角
-                    -0.5f, -0.5f, 0.0f, 0.0f,
-                    // 左上角
-                    -0.5f, 0.5f, 0.0f, 1.0f,
-                    // 右上角
-                    0.5f, 0.5f, 1.0f, 1.0f,
-                    // 右下角
-                    0.5f, -0.5f, 1.0f, 0.0f
-            };
-
-            // 创建FloatBuffer
-            FloatBuffer vertexBuffer = BufferUtils.createFloatBuffer(quadVertices.length);
-            vertexBuffer.put(quadVertices);
-            vertexBuffer.flip();
-
-            // 生成并绑定VBO
-            shieldQuadVBO = GL15.glGenBuffers();
-            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, shieldQuadVBO);
-            GL15.glBufferData(GL15.GL_ARRAY_BUFFER, vertexBuffer, GL15.GL_STATIC_DRAW);
-            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0); // 解绑
-
-            vboInitialized = true;
-
-        } catch (Exception e) {
-            vboInitialized = false;
-            diagnosticWarning("vbo_exception", "VBO initialization failed; buffer=" + shieldQuadVBO, e);
+        // 没有 OpenGL 1.5 时没有 VBO，调用方退回立即模式绘制（原先靠 catch 吞掉异常）
+        if (!GLContext.getCapabilities().OpenGL15) {
+            diagnosticWarning("vbo_unsupported", "OpenGL 1.5 unavailable; shield quad uses immediate mode", null);
+            return;
         }
+
+        // 创建标准化的四边形顶点数据 (位置 + 纹理坐标)
+        // 格式：每个顶点 = (x, y, u, v)
+        float[] quadVertices = {
+                // 左下角
+                -0.5f, -0.5f, 0.0f, 0.0f,
+                // 左上角
+                -0.5f, 0.5f, 0.0f, 1.0f,
+                // 右上角
+                0.5f, 0.5f, 1.0f, 1.0f,
+                // 右下角
+                0.5f, -0.5f, 1.0f, 0.0f
+        };
+
+        // 创建FloatBuffer
+        FloatBuffer vertexBuffer = BufferUtils.createFloatBuffer(quadVertices.length);
+        vertexBuffer.put(quadVertices);
+        vertexBuffer.flip();
+
+        // 生成并绑定VBO
+        shieldQuadVBO = GL15.glGenBuffers();
+        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, shieldQuadVBO);
+        GL15.glBufferData(GL15.GL_ARRAY_BUFFER, vertexBuffer, GL15.GL_STATIC_DRAW);
+        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0); // 解绑
+
+        vboInitialized = true;
     }
 
     /**
@@ -825,108 +867,55 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             return;
         }
 
-        try {
-            flatNormalTexture = GL11.glGenTextures();
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, flatNormalTexture);
+        flatNormalTexture = GL11.glGenTextures();
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, flatNormalTexture);
 
-            ByteBuffer normalPixel = BufferUtils.createByteBuffer(3);
-            normalPixel.put((byte) 128).put((byte) 128).put((byte) 255);
-            normalPixel.flip();
+        ByteBuffer normalPixel = BufferUtils.createByteBuffer(3);
+        normalPixel.put((byte) 128).put((byte) 128).put((byte) 255);
+        normalPixel.flip();
 
-            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGB8, 1, 1, 0,
-                    GL11.GL_RGB, GL11.GL_UNSIGNED_BYTE, normalPixel);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL11.GL_CLAMP);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL11.GL_CLAMP);
-        } catch (Exception e) {
-            flatNormalTexture = -1;
-        }
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGB8, 1, 1, 0,
+                GL11.GL_RGB, GL11.GL_UNSIGNED_BYTE, normalPixel);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL11.GL_CLAMP);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL11.GL_CLAMP);
     }
 
     private void initializeNormalCompositeBuffer() {
-        if (normalCompositeInitialized) {
+        if (normalCompositeInitialized || normalCompositeFailed || !ShaderLib.areBuffersAllowed()) {
             return;
         }
-        if (!ShaderLib.areBuffersAllowed()) {
-            return;
+        normalCompositeTexture = GL11.glGenTextures();
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, normalCompositeTexture);
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGB8, NORMAL_PASS_TEXTURE_SIZE, NORMAL_PASS_TEXTURE_SIZE, 0,
+                GL11.GL_RGB, GL11.GL_UNSIGNED_BYTE, (ByteBuffer) null);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL11.GL_CLAMP);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL11.GL_CLAMP);
+
+        if (ShaderLib.useBufferCore()) {
+            normalCompositeBuffer = ShaderLib.makeFramebuffer(GL30.GL_COLOR_ATTACHMENT0, normalCompositeTexture,
+                    NORMAL_PASS_TEXTURE_SIZE, NORMAL_PASS_TEXTURE_SIZE, 0);
+        } else if (ShaderLib.useBufferARB()) {
+            normalCompositeBuffer = ShaderLib.makeFramebuffer(ARBFramebufferObject.GL_COLOR_ATTACHMENT0,
+                    normalCompositeTexture, NORMAL_PASS_TEXTURE_SIZE, NORMAL_PASS_TEXTURE_SIZE, 0);
+        } else {
+            normalCompositeBuffer = ShaderLib.makeFramebuffer(EXTFramebufferObject.GL_COLOR_ATTACHMENT0_EXT,
+                    normalCompositeTexture, NORMAL_PASS_TEXTURE_SIZE, NORMAL_PASS_TEXTURE_SIZE, 0);
         }
 
-        try {
-            normalCompositeTexture = GL11.glGenTextures();
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, normalCompositeTexture);
-            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGB8, NORMAL_PASS_TEXTURE_SIZE, NORMAL_PASS_TEXTURE_SIZE, 0,
-                    GL11.GL_RGB, GL11.GL_UNSIGNED_BYTE, (ByteBuffer) null);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL11.GL_CLAMP);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL11.GL_CLAMP);
-
-            if (ShaderLib.useBufferCore()) {
-                normalCompositeBuffer = ShaderLib.makeFramebuffer(GL30.GL_COLOR_ATTACHMENT0, normalCompositeTexture,
-                        NORMAL_PASS_TEXTURE_SIZE, NORMAL_PASS_TEXTURE_SIZE, 0);
-            } else if (ShaderLib.useBufferARB()) {
-                normalCompositeBuffer = ShaderLib.makeFramebuffer(ARBFramebufferObject.GL_COLOR_ATTACHMENT0,
-                        normalCompositeTexture, NORMAL_PASS_TEXTURE_SIZE, NORMAL_PASS_TEXTURE_SIZE, 0);
-            } else {
-                normalCompositeBuffer = ShaderLib.makeFramebuffer(EXTFramebufferObject.GL_COLOR_ATTACHMENT0_EXT,
-                        normalCompositeTexture, NORMAL_PASS_TEXTURE_SIZE, NORMAL_PASS_TEXTURE_SIZE, 0);
-            }
-
-            normalCompositeInitialized = normalCompositeBuffer > 0;
-            if (!normalCompositeInitialized) {
-                diagnosticWarning("normal_fbo_failed", "normal framebuffer creation failed; buffer=" + normalCompositeBuffer, null);
-                if (normalCompositeTexture != -1) {
-                    GL11.glDeleteTextures(normalCompositeTexture);
-                    normalCompositeTexture = -1;
-                }
-            }
-        } catch (Exception e) {
-            normalCompositeInitialized = false;
-            diagnosticWarning("normal_fbo_exception", "normal framebuffer initialization exception", e);
-            normalCompositeBuffer = -1;
-            if (normalCompositeTexture != -1) {
-                GL11.glDeleteTextures(normalCompositeTexture);
-                normalCompositeTexture = -1;
-            }
-        }
-    }
-
-    private void cleanupNormalResources() {
-        if (normalCompositeBuffer != -1) {
-            try {
-                if (ShaderLib.useBufferCore()) {
-                    GL30.glDeleteFramebuffers(normalCompositeBuffer);
-                } else if (ShaderLib.useBufferARB()) {
-                    ARBFramebufferObject.glDeleteFramebuffers(normalCompositeBuffer);
-                } else {
-                    EXTFramebufferObject.glDeleteFramebuffersEXT(normalCompositeBuffer);
-                }
-            } catch (Exception e) {
-                // Ignore cleanup errors
-            }
-            normalCompositeBuffer = -1;
-        }
-
-        if (normalCompositeTexture != -1) {
-            try {
-                GL11.glDeleteTextures(normalCompositeTexture);
-            } catch (Exception e) {
-                // Ignore cleanup errors
-            }
+        normalCompositeInitialized = normalCompositeBuffer > 0;
+        if (!normalCompositeInitialized) {
+            // 建不出离屏缓冲时只是不画法线起伏，并且本进程不再重试（原先每帧每艘船都重建一次）
+            normalCompositeFailed = true;
+            diagnosticWarning("normal_fbo_failed", "normal framebuffer creation failed; buffer=" + normalCompositeBuffer
+                    + "; normal relief disabled", null);
+            GL11.glDeleteTextures(normalCompositeTexture);
             normalCompositeTexture = -1;
+            normalCompositeBuffer = -1;
         }
-
-        if (flatNormalTexture != -1) {
-            try {
-                GL11.glDeleteTextures(flatNormalTexture);
-            } catch (Exception e) {
-                // Ignore cleanup errors
-            }
-            flatNormalTexture = -1;
-        }
-
-        normalCompositeInitialized = false;
     }
 
     private void initializeSilhouetteBuffer() {
@@ -965,25 +954,6 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         }
     }
 
-    private void cleanupSilhouetteResources() {
-        if (silhouetteBuffer > 0) {
-            if (ShaderLib.useBufferCore()) {
-                GL30.glDeleteFramebuffers(silhouetteBuffer);
-            } else if (ShaderLib.useBufferARB()) {
-                ARBFramebufferObject.glDeleteFramebuffers(silhouetteBuffer);
-            } else {
-                EXTFramebufferObject.glDeleteFramebuffersEXT(silhouetteBuffer);
-            }
-        }
-        if (silhouetteTexture != -1) {
-            GL11.glDeleteTextures(silhouetteTexture);
-        }
-        silhouetteBuffer = -1;
-        silhouetteTexture = -1;
-        silhouetteInitialized = false;
-        silhouetteFailed = false;
-    }
-
     /**
      * 把舰船、模块和武器的轮廓画进 silhouetteTexture，映射和法线合成贴图相同（贴图 UV 等于护盾四边形的 fragUV）。
      * 透明度阈值和模板缓冲一致，所以贴图里的轮廓就是护盾能画的范围。
@@ -994,9 +964,11 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             return false;
         }
 
-        int previousFramebuffer = GL11.glGetInteger(0x8CA6); // FRAMEBUFFER_BINDING (core/ARB/EXT)
-        initializeSilhouetteBuffer();
-        bindFramebuffer(previousFramebuffer);
+        int previousFramebuffer = outerFramebuffer; // render() 开头查过一次
+        if (!silhouetteInitialized) {
+            initializeSilhouetteBuffer(); // 建缓冲时会绑定新缓冲，建完绑回去
+            bindFramebuffer(previousFramebuffer);
+        }
         if (!silhouetteInitialized) {
             return false;
         }
@@ -1013,6 +985,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             GL11.glViewport(0, 0, SILHOUETTE_TEXTURE_SIZE, SILHOUETTE_TEXTURE_SIZE);
             GL11.glDisable(GL11.GL_BLEND);
             GL11.glDisable(GL11.GL_STENCIL_TEST);
+            GL11.glDisable(GL11.GL_SCISSOR_TEST); // 外部开着裁剪时 512 贴图只会被部分清除
             GL11.glDisable(GL11.GL_DEPTH_TEST);
             GL11.glEnable(GL11.GL_ALPHA_TEST);
             GL11.glAlphaFunc(GL11.GL_GREATER, STENCIL_ALPHA_THRESHOLD);
@@ -1074,7 +1047,8 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
      * 外缘发光：船体内侧一道贴边的细线（模板 = 1），船体外侧一圈柔光（模板 != 1）。
      * 调用时模板缓冲里仍是本舰的轮廓，着色器已绑定，颜色与幅能 uniform 已由扩散波设置。
      */
-    private void renderEdgeGlow(ShipAPI ship, ShieldRenderData shieldData, float spreadLevel, float combinedShieldAlpha) {
+    private void renderEdgeGlow(ShipAPI ship, ShieldRenderData shieldData, float spreadLevel, float combinedShieldAlpha,
+            int stencilRef) {
         bindShaderOptimized();
         GL13.glActiveTexture(GL13.GL_TEXTURE3);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, silhouetteTexture);
@@ -1085,7 +1059,11 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         }
         float renderSize = shieldData.renderSize;
         GL20.glUniform4f(uniform[3], spreadLevel, shieldData.spreadRadius, renderSize * 0.5f, combinedShieldAlpha);
-        GL20.glUniform3f(uniform[4], 1f / renderSize, getEdgeGlowWidth(ship), EDGE_GLOW_STRENGTH);
+        float glowWidth = getEdgeGlowWidth(ship);
+        GL20.glUniform3f(uniform[4], 1f / renderSize, glowWidth, EDGE_GLOW_STRENGTH);
+        // 只画轮廓最远点 + 发光宽度那么大的方块：外侧柔光每个像素要采样 16 次，原先铺满整个护盾四边形
+        // （最小 563 见方），绝大部分像素离船体很远、算完输出 0。贴图坐标按同一映射截取，发光位置不变。
+        float glowHalf = Math.min(renderSize * 0.5f, shieldData.silhouetteExtent + glowWidth * EDGE_GLOW_QUAD_MARGIN + 4f);
 
         GL11.glPushMatrix();
         GL11.glTranslatef(shieldData.center.x, shieldData.center.y, 0.0f);
@@ -1094,18 +1072,13 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         applyShieldBlend();
         GL11.glStencilOp(GL11.GL_KEEP, GL11.GL_KEEP, GL11.GL_KEEP);
 
-        // renderShieldQuadVBO 会在当前矩阵上缩放，每次单独压栈
-        GL11.glStencilFunc(GL11.GL_EQUAL, 1, 255);
+        GL11.glStencilFunc(GL11.GL_EQUAL, stencilRef, 255);
         GL20.glUniform1f(uniform[2], 4.0f);
-        GL11.glPushMatrix();
-        renderShieldQuadVBO(renderSize, renderSize);
-        GL11.glPopMatrix();
+        drawCenteredSubQuad(glowHalf, renderSize);
 
-        GL11.glStencilFunc(GL11.GL_NOTEQUAL, 1, 255);
+        GL11.glStencilFunc(GL11.GL_NOTEQUAL, stencilRef, 255);
         GL20.glUniform1f(uniform[2], 5.0f);
-        GL11.glPushMatrix();
-        renderShieldQuadVBO(renderSize, renderSize);
-        GL11.glPopMatrix();
+        drawCenteredSubQuad(glowHalf, renderSize);
         GL11.glPopMatrix();
 
         // 直接改了 type / state / gnColor，作废缓存
@@ -1116,6 +1089,25 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     static float getEdgeGlowWidth(ShipAPI ship) {
         float width = EDGE_GLOW_MIN_WIDTH + (ship.getCollisionRadius() - EDGE_GLOW_MIN_RADIUS) * EDGE_GLOW_WIDTH_PER_RADIUS;
         return Math.max(EDGE_GLOW_MIN_WIDTH, Math.min(EDGE_GLOW_MAX_WIDTH, width));
+    }
+
+    /**
+     * 以护盾中心为原点、半边长 half 的方块，贴图坐标取护盾四边形（边长 renderSize）里对应的那一块，
+     * 与 renderShieldQuadVBO 的映射一致（x 对 u、y 对 v，左下角为 0）。
+     */
+    private static void drawCenteredSubQuad(float half, float renderSize) {
+        float uvHalf = half / renderSize;
+        float u0 = 0.5f - uvHalf, u1 = 0.5f + uvHalf;
+        GL11.glBegin(GL11.GL_QUADS);
+        GL11.glTexCoord2f(u0, u0);
+        GL11.glVertex2f(-half, -half);
+        GL11.glTexCoord2f(u0, u1);
+        GL11.glVertex2f(-half, half);
+        GL11.glTexCoord2f(u1, u1);
+        GL11.glVertex2f(half, half);
+        GL11.glTexCoord2f(u1, u0);
+        GL11.glVertex2f(half, -half);
+        GL11.glEnd();
     }
 
     private void bindFramebuffer(int framebuffer) {
@@ -1259,7 +1251,9 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
 
                     registeredFallbackNormalSprites.put(entry.optString("id") + keySuffix, sprite);
                 } catch (Exception ex) {
-                    // Skip malformed rows so one bad entry does not break the registry.
+                    // 其他 mod 的数据文件写错一行不该让游戏崩溃：跳过这一行，但记下是哪一行（原先连日志都没有）
+                    LOG.warn("[FILMSHIELD] Skipped malformed normal CSV row " + (i + 2) + " in " + localPath
+                            + " (row number counts the header as row 1)", ex);
                 }
             }
         } catch (IOException | JSONException e) {
@@ -1452,9 +1446,11 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             return false;
         }
 
-        int previousFramebuffer=GL11.glGetInteger(0x8CA6); // FRAMEBUFFER_BINDING (core/ARB/EXT)
-        initializeNormalCompositeBuffer();
-        bindFramebuffer(previousFramebuffer);
+        int previousFramebuffer=outerFramebuffer; // render() 开头查过一次
+        if (!normalCompositeInitialized) {
+            initializeNormalCompositeBuffer(); // 建缓冲时会绑定新缓冲，建完绑回去
+            bindFramebuffer(previousFramebuffer);
+        }
         if (!normalCompositeInitialized || normalCompositeTexture == -1 || normalCompositeBuffer == -1) {
             return false;
         }
@@ -1476,6 +1472,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             GL11.glViewport(0, 0, NORMAL_PASS_TEXTURE_SIZE, NORMAL_PASS_TEXTURE_SIZE);
             GL11.glDisable(GL11.GL_BLEND);
             GL11.glDisable(GL11.GL_STENCIL_TEST);
+            GL11.glDisable(GL11.GL_SCISSOR_TEST); // 外部开着裁剪时 512 贴图只会被部分清除
             GL11.glDisable(GL11.GL_DEPTH_TEST);
             GL11.glDisable(GL11.GL_ALPHA_TEST);
             GL11.glColorMask(true, true, true, true);
@@ -1526,9 +1523,6 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                     renderedAny = true;
                 }
             }
-        } catch (Exception e) {
-            renderedAny = false;
-            diagnosticWarning("normal_pass_exception", "normal composite exception; " + shipIdentity(ship), e);
         } finally {
             if (modelViewPushed) {
                 GL11.glMatrixMode(GL11.GL_MODELVIEW);
@@ -1577,6 +1571,19 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             GL13.glClientActiveTexture(GL13.GL_TEXTURE0);
             GL11.glMatrixMode(GL11.GL_MODELVIEW);
             bindShaderOptimized();
+            // 模板写掩码和清除值显式设好（随外层 glPushAttrib 一起恢复），不依赖别的 mod 留下的状态
+            GL11.glStencilMask(0xFF);
+            GL11.glClearStencil(0);
+            stencilRef = 0;
+            outerFramebuffer = ShaderLib.areBuffersAllowed() ? GL11.glGetInteger(0x8CA6) : 0; // FRAMEBUFFER_BINDING
+            if (outerFramebuffer != stencilCheckedFramebuffer) {
+                stencilCheckedFramebuffer = outerFramebuffer;
+                stencilAvailable = GL11.glGetInteger(GL11.GL_STENCIL_BITS) > 0;
+                if (!stencilAvailable)
+                    diagnosticWarning("stencil_unavailable_skip", "stencilBits=0 on framebuffer " + outerFramebuffer
+                            + "; film shield skipped while it stays bound", null);
+            }
+            if (!stencilAvailable) return;
             for(ShipAPI ship:renderableShieldShips) {
                 if(shouldSkipFighterRendering(ship)||getShieldVisibility(ship)<=0f) continue;
                 Vector2f center=FilmShield.visual(ship).getCenter(ship);
@@ -1602,6 +1609,17 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             GL11.glPopClientAttrib();
             GL11.glPopAttrib();
         }
+    }
+
+    // 取本艘船的模板编号；本帧第一艘船或编号用满时先清模板缓冲
+    private int nextStencilRef() {
+        if (stencilRef >= 255) {
+            stencilRef = 0;
+        }
+        if (stencilRef == 0) {
+            GL11.glClear(GL11.GL_STENCIL_BUFFER_BIT);
+        }
+        return ++stencilRef;
     }
 
     protected void processShield(ShipAPI ship) {
@@ -1638,9 +1656,9 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
 
         // 第一步：绘制船只轮廓到模板缓冲
         GL11.glColorMask(false, false, false, false);
-        GL11.glStencilFunc(GL11.GL_ALWAYS, 1, 255);
+        int ref = nextStencilRef();
+        GL11.glStencilFunc(GL11.GL_ALWAYS, ref, 255);
         GL11.glStencilOp(GL11.GL_KEEP, GL11.GL_KEEP, GL11.GL_REPLACE);
-        GL11.glClear(GL11.GL_STENCIL_BUFFER_BIT);
         GL11.glEnable(GL11.GL_ALPHA_TEST);
         GL11.glAlphaFunc(GL11.GL_GREATER, STENCIL_ALPHA_THRESHOLD);
 
@@ -1684,8 +1702,19 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         }
 
         // 额外法线合成贴图：读取舰船/武器法线，供护盾shader做起伏光照
-        hasNormalRelief = FilmShieldSettings.enableNormalRelief && ENABLE_NORMAL_RELIEF && normalUniformsAvailable
-                && renderNormalCompositeTexture(ship, shieldCenter, max);
+        if (FilmShieldSettings.enableNormalRelief && ENABLE_NORMAL_RELIEF && normalUniformsAvailable) {
+            // 上次什么法线都没画出来的船，隔 NORMAL_RETRY_INTERVAL 秒再试：没有法线图时这一步也要切缓冲、清屏、逐个查表
+            float now = engine.getTotalElapsedTime(false);
+            Float retryAt = normalRetryAt.get(ship);
+            if (retryAt == null || now >= retryAt) {
+                hasNormalRelief = renderNormalCompositeTexture(ship, shieldCenter, max);
+                if (hasNormalRelief) {
+                    normalRetryAt.remove(ship);
+                } else {
+                    normalRetryAt.put(ship, now + NORMAL_RETRY_INTERVAL);
+                }
+            }
+        }
         // 外缘发光用的轮廓贴图；需要着色器、rimTex uniform、VBO 和离屏缓冲都可用
         if (!vboInitialized) {
             initShieldQuadVBO();
@@ -1700,7 +1729,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         catch (RuntimeException error) { diagnosticWarning("render_probe_exception", "GL diagnostic probe failed", error); }
 
         // 第二步：在船只轮廓内渲染护盾
-        GL11.glStencilFunc(GL11.GL_EQUAL, 1, 255);
+        GL11.glStencilFunc(GL11.GL_EQUAL, ref, 255);
         GL11.glStencilOp(GL11.GL_KEEP, GL11.GL_KEEP, GL11.GL_KEEP);
         GL11.glColorMask(true, true, true, true);
         GL11.glAlphaFunc(GL11.GL_GREATER, 0.0f);
@@ -1750,8 +1779,8 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             // GN护盾颜色（基础蓝色）- 固定值，每次都设置（但GPU驱动会优化）
             GL20.glUniform3f(uniform[4], 0.2f, 0.4f, 1.0f);
             java.awt.Color low=visual.getLowColor(), high=visual.getHighColor();
-            GL20.glUniform3f(uniform[9],low.getRed()/255f,low.getGreen()/255f,low.getBlue()/255f);
-            GL20.glUniform3f(uniform[10],high.getRed()/255f,high.getGreen()/255f,high.getBlue()/255f);
+            GL20.glUniform3f(uniform[9],low.getRed()*INV_255,low.getGreen()*INV_255,low.getBlue()*INV_255);
+            GL20.glUniform3f(uniform[10],high.getRed()*INV_255,high.getGreen()*INV_255,high.getBlue()*INV_255);
 
             // 幅能等级（用于颜色混合）- 缓存优化
             setUniform1fCached(uniform[5], fluxLevel, cachedFluxLevel);
@@ -1768,9 +1797,9 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         } else {
             // 如果着色器未初始化，设置基础颜色（蓝色到红色渐变）
             java.awt.Color low=visual.getLowColor(),high=visual.getHighColor();
-            float r=(low.getRed()+(high.getRed()-low.getRed())*fluxLevel)/255f;
-            float g=(low.getGreen()+(high.getGreen()-low.getGreen())*fluxLevel)/255f;
-            float b=(low.getBlue()+(high.getBlue()-low.getBlue())*fluxLevel)/255f;
+            float r=(low.getRed()+(high.getRed()-low.getRed())*fluxLevel)*INV_255;
+            float g=(low.getGreen()+(high.getGreen()-low.getGreen())*fluxLevel)*INV_255;
+            float b=(low.getBlue()+(high.getBlue()-low.getBlue())*fluxLevel)*INV_255;
             GL11.glColor4f(r, g, b, combinedShieldAlpha);
         }
 
@@ -1805,7 +1834,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
 
         // 外缘发光：放在最后，船体外侧那一半要用模板取反
         if (hasEdgeGlow) {
-            renderEdgeGlow(ship, shieldData, spreadLevel, combinedShieldAlpha);
+            renderEdgeGlow(ship, shieldData, spreadLevel, combinedShieldAlpha, ref);
         }
 
         // 清理OpenGL状态
@@ -1832,8 +1861,9 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             ShieldRenderData shieldData, boolean hasNormalRelief) {
         ShieldVisual visual=FilmShield.visual(ship);
         java.util.List<? extends ShieldHit> hitDatas=visual==null?null:visual.getHits();
+        ArrayList<ShipAPI> hitModules=collectHitModules(ship,visual);
 
-        if (hitDatas == null || hitDatas.isEmpty()) {
+        if ((hitDatas == null || hitDatas.isEmpty()) && hitModules == null) {
             return;
         }
 
@@ -1864,10 +1894,57 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             GL20.glUniform3f(uniform[8], NORMAL_LIGHT_DIR_X, NORMAL_LIGHT_DIR_Y, NORMAL_LIGHT_DIR_Z);
         }
 
-        // 遍历击中数据（使用通用接口）
+        if (hitDatas != null) {
+            drawHits(hitDatas, visual, ship, ship, null, combinedShieldAlphaBase, shieldCenterRel, invShieldRenderSize);
+        }
+        if (hitModules != null) {
+            for (ShipAPI module : hitModules) {
+                ShieldVisual moduleVisual = FilmShield.visual(module);
+                drawHits(moduleVisual.getHits(), moduleVisual, ship, module, module, combinedShieldAlphaBase,
+                        shieldCenterRel, invShieldRenderSize);
+            }
+        }
+
+        GL11.glPopMatrix();
+    }
+
+    /**
+     * 跟着母舰一起画、而且自己有受击记录的模块。模块的受击记在模块自己的控制器里，坐标也相对模块，
+     * 原先渲染只读母舰的受击列表，打在模块上的受击永远不显示。没有这样的模块时返回 null（不分配列表）。
+     */
+    private static ArrayList<ShipAPI> collectHitModules(ShipAPI ship, ShieldVisual shipVisual) {
+        if (!ship.isShipWithModules()) {
+            return null;
+        }
+        ArrayList<ShipAPI> result = null;
+        for (ShipAPI module : ship.getChildModulesCopy()) {
+            if (module == null || !module.isAlive() || module.isHulk() || !isModuleAttached(ship, module)) continue;
+            ShieldVisual moduleVisual = FilmShield.visual(module);
+            if (moduleVisual == null || moduleVisual == shipVisual) continue;
+            java.util.List<? extends ShieldHit> hits = moduleVisual.getHits();
+            if (hits == null || hits.isEmpty()) continue;
+            if (result == null) result = new ArrayList<ShipAPI>();
+            result.add(module);
+        }
+        return result;
+    }
+
+    /**
+     * 画一组受击。frameShip 是当前矩阵所在的舰船（母舰）；hitShip 不为 null 时，受击坐标相对 hitShip（模块）的
+     * 位置和朝向记录，先换算到世界坐标再换算到 frameShip 的坐标系。
+     */
+    private void drawHits(java.util.List<? extends ShieldHit> hitDatas, ShieldVisual visual, ShipAPI frameShip,
+            ShipAPI levelShip, ShipAPI hitShip, float combinedShieldAlphaBase, Vector2f shieldCenterRel,
+            float invShieldRenderSize) {
         for (ShieldHit hit : hitDatas) {
             float hitLevel=hit.getLevel(), hitSize=hit.getSize();
             Vector2f rel=hit.getRel();
+            if (hitShip != null) {
+                Vector2f world = VectorUtils.rotate(rel, hitShip.getFacing(), new Vector2f());
+                world.x += hitShip.getLocation().x - frameShip.getLocation().x;
+                world.y += hitShip.getLocation().y - frameShip.getLocation().y;
+                rel = VectorUtils.rotate(world, -frameShip.getFacing(), world);
+            }
 
             if (shaderInitialized) {
                 // type = 1: 击中效果模式
@@ -1875,29 +1952,24 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
 
                 // state: (life, size, relX, relY)
                 GL20.glUniform4f(uniform[3], hitLevel, hitSize,
-                        rel.x / 256.0f, rel.y / 256.0f);
+                        rel.x * INV_HIT_UV_SCALE, rel.y * INV_HIT_UV_SCALE);
 
                 // hit 分支会把 gnColor 临时当作法线映射参数读取。
                 GL20.glUniform3f(uniform[4], shieldCenterRel.x, shieldCenterRel.y, invShieldRenderSize);
-                GL20.glUniform1f(uniform[5], Math.max(0f,Math.min(1f,visual.getLevel(ship))));
+                GL20.glUniform1f(uniform[5], Math.max(0f,Math.min(1f,visual.getLevel(levelShip))));
             }
-
-            Vector2f size = new Vector2f(hitSize, hitSize);
-            Vector2f relPos = rel;
 
             GL11.glBegin(GL11.GL_QUADS);
             GL11.glTexCoord2f(0.0f, 0.0f);
-            GL11.glVertex2f(-size.x + relPos.x, -size.y + relPos.y);
+            GL11.glVertex2f(-hitSize + rel.x, -hitSize + rel.y);
             GL11.glTexCoord2f(0.0f, 1.0f);
-            GL11.glVertex2f(-size.x + relPos.x, size.y + relPos.y);
+            GL11.glVertex2f(-hitSize + rel.x, hitSize + rel.y);
             GL11.glTexCoord2f(1.0f, 1.0f);
-            GL11.glVertex2f(size.x + relPos.x, size.y + relPos.y);
+            GL11.glVertex2f(hitSize + rel.x, hitSize + rel.y);
             GL11.glTexCoord2f(1.0f, 0.0f);
-            GL11.glVertex2f(size.x + relPos.x, -size.y + relPos.y);
+            GL11.glVertex2f(hitSize + rel.x, -hitSize + rel.y);
             GL11.glEnd();
         }
-
-        GL11.glPopMatrix();
     }
 
     // 着色器创建方法已移至FilmShieldShaderManager
