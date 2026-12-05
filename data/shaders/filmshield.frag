@@ -41,7 +41,7 @@ vec4 applyNormalRelief(vec2 uv, vec3 baseColor) {
     vec3 n = texture2D(normalTex, uv).xyz * 2.0 - 1.0;
     n *= inversesqrt(max(dot(n, n), 1.0e-8));
 
-    vec3 l = normalize(normalLightDir);
+    vec3 l = normalLightDir; // already normalized on the CPU
     float relief = dot(n, l) - l.z;
 
     float lighting = clamp(1.0 + relief * normalCtrl.y, 0.75, 2.0);
@@ -102,7 +102,7 @@ vec4 shieldLight(vec3 tint, float glow, float crest, float cells, float grid, fl
 }
 
 void main() {
-    vec4 col = texture2D(shieldTex, fragUV);
+    vec4 col = vec4(1.0); // only the stencil pass (type 3) samples shieldTex
     float alpha = 0.0;
     vec3 finalColor = vec3(0.2, 0.4, 1.0);
     vec2 reliefUV = fragUV;
@@ -117,7 +117,8 @@ void main() {
         vec2 p = (fragUV - 0.5) * (2.0 * Q);
         float d2 = dot(p, p);
         float d = sqrt(d2);          // needed linearly for the ring position
-        float ang = atan(p.y, p.x);
+        // atan(0, 0) is undefined in GLSL; the single texel at the exact center uses 0
+        float ang = d2 > 1.0e-6 ? atan(p.y, p.x) : 0.0;
         vec3 tint = mix(lowColor, highColor, clamp(fluxLevel, 0.0, 1.0));
 
         // Wobble uses integer angular / temporal frequencies only, so it is seamless
@@ -241,6 +242,7 @@ void main() {
         alpha = 1.0;
         finalColor = vec3(1.0, 1.0, 1.0);
     } else {
+        col = texture2D(shieldTex, fragUV);
         alpha = 1.0;
         finalColor = gnColor + vec3(fluxLevel * 0.0001);
     }

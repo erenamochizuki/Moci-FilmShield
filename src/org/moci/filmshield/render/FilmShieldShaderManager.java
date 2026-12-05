@@ -22,6 +22,10 @@ public class FilmShieldShaderManager {
     private static FilmShieldShaderManager shared;
     private final java.util.Set<String> reportedSources = new java.util.HashSet<>();
     private final java.util.Set<Integer> reportedReuse = new java.util.HashSet<>();
+    // 编译或链接失败的程序：源码有错，重试结果不会变。记住后直接返回 0，不再每秒重读文件、重编译、刷日志。
+    private final java.util.Set<String> failedPrograms = new java.util.HashSet<>();
+    // 暂时性异常（如当时还没有 GL 上下文）保留重试，同一种异常只记一次日志
+    private final java.util.Set<String> reportedExceptions = new java.util.HashSet<>();
 
     /**
      * 进程内共享实例（与抽离前 Moci 的单例一致）。只在渲染线程调用。
@@ -59,6 +63,10 @@ public class FilmShieldShaderManager {
             return 0;
         }
         
+        if (failedPrograms.contains(shaderKey)) {
+            return 0;
+        }
+
         if (shaders.containsKey(shaderKey)) {
             if (isShaderValid(shaderKey)) {
                 if (reportedReuse.add(shaders.get(shaderKey)))
@@ -87,12 +95,16 @@ public class FilmShieldShaderManager {
                 LOG.info("[FILMSHIELD_SHADER] linked key=" + shaderKey + ", program=" + programID);
                 return programID;
             } else {
-                LOG.warn("[FILMSHIELD_SHADER] Program link failed key=" + shaderKey);
+                failedPrograms.add(shaderKey);
+                LOG.warn("[FILMSHIELD_SHADER] Program build failed key=" + shaderKey
+                        + "; compile/link errors are logged above, not retrying until restart");
                 return 0;
             }
             
         } catch (Exception e) {
-            LOG.error("[FILMSHIELD_SHADER] Exception while creating program key=" + shaderKey, e);
+            // 暂时性失败（例如还没有 GL 上下文）：返回 0 让渲染器按间隔重试并退回固定管线
+            if (reportedExceptions.add(shaderKey + ":" + e.getClass().getName() + ":" + e.getMessage()))
+                LOG.error("[FILMSHIELD_SHADER] Exception while creating program key=" + shaderKey + " (logged once)", e);
             return 0;
         }
     }
@@ -123,11 +135,7 @@ public class FilmShieldShaderManager {
             return false;
         }
         
-        try {
-            return GL20.glIsProgram(shaderID);
-        } catch (Exception e) {
-            return false;
-        }
+        return GL20.glIsProgram(shaderID);
     }
     
     /**
@@ -194,13 +202,10 @@ public class FilmShieldShaderManager {
      */
     public void cleanup() {
         for (Map.Entry<String, Integer> entry : shaders.entrySet()) {
-            try {
-                GL20.glDeleteProgram(entry.getValue());
-            } catch (Exception e) {
-                // Ignore cleanup errors
-            }
+            GL20.glDeleteProgram(entry.getValue());
         }
         shaders.clear();
+        failedPrograms.clear();
     }
     
     public boolean isOpenGL20Supported() {

@@ -81,12 +81,13 @@ public final class FilmShieldContractTest {
      */
     static class Hull {
         boolean alive=true,hulk,removed,phased,overloaded,venting,shieldOn=true,skip;
-        boolean lastHard; float flux,arc=120,radius=90;
+        boolean lastHard; float flux,maxFlux=10000f,arc=120,radius=90;
         float hitpoints=900f;
         float forcedFacing=Float.NaN;
         int arcWrites,appearanceWrites;
         Color inner=Color.BLUE,ring=Color.CYAN;
         float[][] armor={{100,100},{100,100}};
+        int[] cellAt; // getCellAtLocation 的返回值；null 表示命中点不在网格内
         final Map<String,Object> custom=new HashMap<>();
         final Map<String,MutableStat> stats=new HashMap<>();
         final List<Object> listeners=new ArrayList<>();
@@ -105,9 +106,17 @@ public final class FilmShieldContractTest {
                 case "isOverloadedOrVenting": return overloaded||venting;
                 case "isOverloaded": return overloaded;
                 case "isVenting": return venting;
-                case "increaseFlux": flux+=(Float)a[0]; lastHard=(Boolean)a[1]; return false;
+                case "increaseFlux": {
+                    // 照原版 0.98a：软幅能会超过上限就整笔拒收；硬幅能照加，超过上限即过载并截到上限
+                    float amount=(Float)a[0]; boolean hard=(Boolean)a[1];
+                    if(overloaded||venting) return false;
+                    if(!hard&&flux+amount>maxFlux) return false;
+                    flux+=amount; lastHard=hard;
+                    if(flux>maxFlux) { flux=maxFlux; overloaded=true; }
+                    return true;
+                }
                 case "getCurrFlux": return flux;
-                case "getMaxFlux": return 10000f;
+                case "getMaxFlux": return maxFlux;
             } return zero(m.getReturnType());
         });
         final MutableShipStatsAPI mutable=proxy(MutableShipStatsAPI.class,(m,a)->{
@@ -116,6 +125,7 @@ public final class FilmShieldContractTest {
         });
         final ArmorGridAPI armorAPI=proxy(ArmorGridAPI.class,(m,a)->{
             if(m.getName().equals("getGrid")) return armor;
+            if(m.getName().equals("getCellAtLocation")) return cellAt;
             if(m.getName().equals("setArmorValue")) { armor[(Integer)a[0]][(Integer)a[1]]=(Float)a[2]; return null; }
             return zero(m.getReturnType());
         });
@@ -169,7 +179,8 @@ public final class FilmShieldContractTest {
     /** 假命中：模拟一次伤害结算所需的 {@code DamageAPI}，包括修正器、伤害量、DPS/软通量/破片等标记。 */
     static class Hit {
         final MutableStat modifier=new MutableStat(1f);
-        float amount=100,duration=.1f; boolean dps,soft,force; DamageType type=DamageType.ENERGY;
+        float amount=100,duration=.1f; boolean dps,soft,force,missile; DamageType type=DamageType.ENERGY;
+        MutableShipStatsAPI attacker; // DamageAPI.getStats()：攻击方属性
         final DamageAPI api=proxy(DamageAPI.class,(m,a)->{
             switch(m.getName()) {
                 case "getModifier":return modifier;
@@ -177,6 +188,7 @@ public final class FilmShieldContractTest {
                 case "isDps":return dps; case "getDpsDuration":return duration;
                 case "isSoftFlux":return soft; case "isForceHardFlux":return force;
                 case "getType":return type;
+                case "isMissile":return missile; case "getStats":return attacker;
             } return zero(m.getReturnType());
         });
     }
@@ -304,6 +316,144 @@ public final class FilmShieldContractTest {
         FilmShield.detach(parent.ship);
     }
 
+    /**
+     * 满幅附近的软幅能命中：原版拒收，贴膜盾改按硬幅能加满并过载（与原版护盾一致），不能吸收了却不加幅能。
+     * 原版模式下关盾期间被直接打掉的装甲：重新开盾后保持被打掉；护盾连续开着时装甲照常冻结。
+     */
+    static void fluxCapAndReopenTests() {
+        CombatEngineAPI previous=Global.getCombatEngine();
+        SettingsAPI previousSettings=Global.getSettings();
+        Global.setSettings(proxy(SettingsAPI.class,(method,args)->zero(method.getReturnType())));
+        Map<String,Object> engineData=new HashMap<>();
+        Global.setCombatEngine(proxy(CombatEngineAPI.class,(method,args)->method.getName().equals("getCustomData")
+                ?engineData:zero(method.getReturnType())));
+        try {
+            Hull h=new Hull(false);
+            FilmShieldController c=FilmShield.attach(h.ship,external("fluxcap"));
+            c.setEnabled(true);
+            h.flux=h.maxFlux-5f;
+            BeamAPI beam=proxy(BeamAPI.class,(m,a)->zero(m.getReturnType()));
+            Hit beamHit=new Hit();beamHit.dps=true; // 100 x 0.1s = 10 soft flux, more than the 5 left
+            check(c.modifyDamageTaken(beam,h.ship,beamHit.api,null,false)!=null,"near-max soft hit is still absorbed");
+            check(h.overloaded,"near-max soft hit overloads like a native shield");
+            near(h.maxFlux,h.flux,"near-max soft hit fills flux to the cap");
+            check(!c.isActive(),"overloaded film stops absorbing");
+            FilmShield.detach(h.ship);
+
+            Hull n=new Hull(true);
+            FilmShieldController film=FilmShield.attach(n.ship,ShieldProfile.builder("reopen").build());
+            film.advance(.1f);
+            n.shieldOn=false;
+            film.advance(.1f);
+            check(film.modifyDamageTaken(null,n.ship,new Hit().api,null,false)==null,"shield-down hit is not absorbed");
+            n.armor[0][0]=60f;
+            film.advance(.1f);
+            n.shieldOn=true;
+            film.advance(.1f);
+            near(60f,n.armor[0][0],"reopening never heals armor lost while the shield was down");
+            n.armor[0][1]=70f;
+            film.advance(.1f);
+            near(100f,n.armor[0][1],"armor stays frozen while the shield remains up");
+            FilmShield.detach(n.ship);
+
+            // 跟随母舰的模块：母舰关盾、模块自己的原版盾开着时，模块命中不被吸收，装甲也不冻结；母舰开盾后照常冻结
+            Hull mother=new Hull(true),part=new Hull(true);
+            part.parent=mother.ship;mother.modules.add(part.ship);
+            ShieldProfile inherited=ShieldProfile.builder("module_freeze").build();
+            FilmShield.attach(mother.ship,inherited);FilmShield.attachModules(mother.ship,inherited);
+            FilmShieldController partFilm=FilmShield.find(part.ship);
+            check(partFilm!=null,"module inherits the parent's film");
+            mother.shieldOn=false;part.shieldOn=true;
+            check(!partFilm.isActive(),"module follows the parent's shield, not its own");
+            partFilm.advance(.1f);
+            part.armor[0][0]=40f;
+            partFilm.advance(.1f);
+            near(40f,part.armor[0][0],"module armor is not frozen while the parent's shield is down");
+            mother.shieldOn=true;
+            partFilm.advance(.1f);
+            part.armor[0][1]=70f;
+            partFilm.advance(.1f);
+            near(100f,part.armor[0][1],"module armor freezes while the parent's shield is up");
+            FilmShield.detach(mother.ship);
+        } finally {
+            Global.setCombatEngine(previous);
+            Global.setSettings(previousSettings);
+        }
+    }
+    /**
+     * 吸收命中只备份、恢复命中格周围的窗口：窗口内被吸收命中残留的伤害补回，
+     * 窗口外在这之前被别的伤害打掉的装甲保持不变（不能用较旧的快照整张恢复）。
+     */
+    /** 幅能按原版护盾的系数换算：护盾一族的受伤系数生效、船体一族不生效；导弹用导弹系数；攻击方对护盾增伤生效。 */
+    static void shieldMultTests() {
+        Hull h=new Hull(false);
+        FilmShieldController c=FilmShield.attach(h.ship,external("shield_mults"));
+        c.setEnabled(true);
+        java.util.function.Function<String,MutableStat> stat=name->h.stats.computeIfAbsent(name,k->new MutableStat(1f));
+        stat.apply("getEnergyShieldDamageTakenMult").modifyMult("t",0.5f);
+        stat.apply("getEnergyDamageTakenMult").modifyMult("t",0.1f);          // hull/armor only: must not matter
+        float before=h.flux;
+        c.modifyDamageTaken(null,h.ship,new Hit().api,null,false);
+        near(50f,h.flux-before,"energy shield damage taken mult applies, hull mult does not");
+        stat.apply("getMissileShieldDamageTakenMult").modifyMult("t",0.5f);
+        stat.apply("getProjectileShieldDamageTakenMult").modifyMult("t",0.25f);
+        Hit missile=new Hit();missile.missile=true;
+        before=h.flux;
+        c.modifyDamageTaken(null,h.ship,missile.api,null,false);
+        near(25f,h.flux-before,"missiles use the missile shield mult, not the projectile one");
+        Hit boosted=new Hit();
+        boosted.attacker=new Hull(false).mutable;
+        ((MutableStat)boosted.attacker.getDamageToTargetShieldsMult()).modifyMult("t",2f);
+        before=h.flux;
+        c.modifyDamageTaken(null,h.ship,boosted.api,null,false);
+        near(25f,h.flux-before,"attacker damage-to-shields mult applies (0.5 x 0.25 x 2 x 100)");
+        FilmShield.detach(h.ship);
+    }
+    /**
+     * EMP 按命中决定：被吸收的命中免疫，放行的命中照常吃 EMP；immuneEMPEffects 用独立修正、不被逐次设置覆盖。
+     * release 误当拆卸用时走完整 dispose（监听器和登记都移除）；getHitDatas 是只读视图。
+     */
+    static void empAndApiTests() {
+        Hull h=new Hull(false);
+        FilmShieldController c=FilmShield.attach(h.ship,external("emp"));
+        c.setEnabled(true);
+        MutableStat emp=h.mutable.getEmpDamageTakenMult();
+        c.modifyDamageTaken(null,h.ship,new Hit().api,null,false);
+        near(0f,emp.getModifiedValue(),"absorbed hit is EMP immune");
+        c.setEnabled(false);
+        c.modifyDamageTaken(null,h.ship,new Hit().api,null,false);
+        near(1f,emp.getModifiedValue(),"a hit the film lets through takes EMP");
+        c.setEnabled(true);
+        c.immuneEMPEffects(0.1f);
+        c.modifyDamageTaken(null,h.ship,new Hit().api,null,false);
+        near(0f,emp.getModifiedValue(),"absorbed hit stays immune with a level reduction");
+        c.setEnabled(false);
+        c.modifyDamageTaken(null,h.ship,new Hit().api,null,false);
+        near(.6f,emp.getModifiedValue(),"level-based EMP reduction survives per-hit toggling");
+        boolean readOnly=false;
+        try { c.getHitDatas().clear(); } catch(UnsupportedOperationException e) { readOnly=true; }
+        check(readOnly,"legacy hit list is read-only");
+        FilmShield.release(c);
+        check(c.isDisposed(),"release on a live controller disposes it");
+        check(h.listeners.isEmpty(),"release removes the damage listener");
+        check(FilmShield.find(h.ship)==null,"release removes the registration");
+        near(1f,emp.getModifiedValue(),"dispose removes both EMP modifiers");
+    }
+    static void windowedArmorTests() {
+        Hull h=new Hull(false);
+        h.armor=new float[10][10];
+        for(float[] row:h.armor) java.util.Arrays.fill(row,100f);
+        FilmShieldController c=FilmShield.attach(h.ship,external("window"));
+        c.setEnabled(true);
+        h.armor[8][8]=50f;               // damaged by something else before the absorbed hit
+        h.cellAt=new int[]{1,1};
+        check(c.modifyDamageTaken(null,h.ship,new Hit().api,new Vector2f(),false)!=null,"windowed hit absorbed");
+        h.armor[1][1]=99f;               // residual damage of the absorbed hit
+        c.modifyDamageTaken(null,h.ship,new Hit().api,null,false);   // next callback finishes the restore
+        near(100f,h.armor[1][1],"absorbed residue inside the window is restored");
+        near(50f,h.armor[8][8],"damage outside the window is never healed from an older snapshot");
+        FilmShield.detach(h.ship);
+    }
     static void controlModeArmorTests() {
         CombatEngineAPI previous=Global.getCombatEngine();
         SettingsAPI previousSettings=Global.getSettings();
@@ -627,6 +777,10 @@ public final class FilmShieldContractTest {
         nativeArcTests();
         shieldlessNativeTests();
         controlModeArmorTests();
+        fluxCapAndReopenTests();
+        windowedArmorTests();
+        shieldMultTests();
+        empAndApiTests();
         // —— 参数校验：NaN 与负数倍率必须被拒绝 ——
         reject(()->ShieldProfile.builder("bad").fluxPerDamage(Float.NaN).build(),"reject NaN");
         reject(()->ShieldProfile.builder("bad").fragmentationMultiplier(-1).build(),"reject negative multiplier");
