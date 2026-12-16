@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | mod ID | `moci_filmshield`（常量 `FilmShield.MOD_ID`） |
-| 版本 / API 主版本 | `1.0.0` / `1`（`FilmShield.API_VERSION`）。1.1.0～1.4.0 是更早的测试版，版本号比 1.0.0 大，依赖里**不要**写它们 |
+| 版本 / API 主版本 | `1.0.0` / `1`（`FilmShield.API_VERSION`） |
 | 游戏 / Java | Starsector 0.98 / Java 17 |
 | 运行依赖 | LazyLib（`lw_lazylib`）、GraphicsLib（`shaderLib`）。不依赖 Moci、MagicLib、LunaLib |
 | 公共包 | `org.moci.filmshield.api`（`FilmShield`、`FilmShieldProvider`、`ShieldProfile`、`ShieldVisual`、`ShieldHit`、`ShieldHooks`） |
@@ -61,7 +61,7 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 
     @Override public void applyEffectsAfterShipCreation(ShipAPI ship, String id) {
         FilmShieldController c = FilmShield.attach(ship, PROFILE, id);
-        if (c == null) return;   // 没被选中：后面任何副作用都不能做
+        if (c == null || FilmShield.find(ship) != c) return;  // 成功登记后再添加副作用
         // 外控模式：c.setEnabled(true/false)，默认关
     }
 }
@@ -100,7 +100,7 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 
 | 方法 | 默认 | 约束 / 说明 |
 |---|---|---|
-| `hullmodId(String)` | null | 把旧的双参数 `attach` 绑定到某只船插，让它参加选择 |
+| `hullmodId(String)` | null | 把双参数 `attach` 绑定到某只船插，让它参加选择 |
 | `control(Control)` | `NATIVE_SHIELD` | `EXTERNAL`：不跟原版盾键，`setEnabled` 控制，默认关 |
 | `fluxPerDamage(float)` | 1 | 有限且 ≥ 0 |
 | `fragmentationMultiplier(float)` | 1 | 破片伤害额外系数，有限且 ≥ 0 |
@@ -145,7 +145,7 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 - `attach` 返回 null / `isSelected` 为 false / `registerVisual` 返回 false 时，**立即返回**，不加监听器、不改属性、不建 UI、不隐藏原版盾。
 - 不要给已接入的船再加 `filmshield_surface`，它也是参与者，会参与竞争。
 - 不要为同一只船插同时启动旧护盾脚本和前置控制器。
-- `FilmShield.find(ship)` 返回当前赢家，不一定属于接入方。改开关、强转、`detach` 之前先核对 `controller.getHullmodId()` 或 profile ID。
+- `FilmShield.find(ship)` 返回已登记的标准控制器；纯视觉接入用 `FilmShield.visual(ship)` 查询。改开关、强转、`detach` 之前先核对 `controller.getHullmodId()` 或 profile ID。
 - `FilmShield.detach` 不会还原原版护盾参数（盾角、半径、颜色、绘制开关）。不要在运行时热拆在场舰船；要改装配就重建舰船。
 - 选择在舰船创建时按 `ShipVariantAPI.getHullMods()` 顺序确定（含 builtIn，跳过 suppressed）；不是 mod 加载顺序，也不是装配界面的显示顺序。战斗中改船插列表不会热切换。
 - 原版模式（`NATIVE_SHIELD`）遇到无原版护盾的船只记警告、返回不起作用的控制器；无原版护盾的设计用 `EXTERNAL`。
