@@ -14,6 +14,10 @@ Moci 有权授权的原创代码采用 [PolyForm Noncommercial License 1.0.0](LI
 
 Original code that Moci can license is offered under [PolyForm Noncommercial 1.0.0](LICENSE). Noncommercial mods may use the APIs. When distributing covered code or binaries, provide the license text or its official URL and pass on the required notice in [NOTICE.md](NOTICE.md).
 
+**Moci 的美术资源禁止商用。** 非商业 Mod 可直接引用玩家另行安装的 MechLib 中的贴图，无需申请。将原图或改图放进自己的 Mod 或补丁前，须先取得 Moci 明确的书面同意，免费发布也一样。
+
+**Commercial use of Moci’s artwork is prohibited.** Noncommercial mods may reference textures directly from a separately installed copy of MechLib without asking. Including original or modified artwork in your own mod or patch requires Moci’s prior express written permission, even for free releases.
+
 [素材使用许可 / Asset terms](ASSET-LICENSE.md) · [作者署名 / Credits](CREDITS.md) · [第三方声明 / Third-party notices](THIRD-PARTY-NOTICES.md)
 
 ## 安装与构建
@@ -103,6 +107,8 @@ IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项�
 遇到整船色块、黑盾或效果消失时，请保留从启动、进入战斗到异常发生后的完整 starsector.log，并注明舰体、敌我、首次出现时机和是否自行恢复。请勿只截取 shader ready：它只证明初始化成功，不证明之后每次绘制都正常。
 
 ## 1.0.0 贴膜效果
+
+素材使用许可更新至 1.1。美术禁止商用。非商业 Mod 可直接引用玩家已安装的 MechLib 贴图，随包附带原图或改图须先取得 Moci 明确的书面同意。
 
 2026-12-16 文档更新。发布包增加 PolyForm Noncommercial License 1.0.0 原文、中文说明、必需声明、素材使用许可、作者署名及第三方声明。游戏功能和文件接口保持不变。
 
