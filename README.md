@@ -8,6 +8,18 @@
 
 这是从 Moci GN 护盾提取的公共运行库，包含伤害结算、模块跟随、状态 HUD、命中特效、GLSL 着色器、法线合成与降级渲染。只依赖游戏、LazyLib 和 GraphicsLib；不需要安装 Moci、BoxUtil、MagicLib 或 LunaLib。
 
+## 使用与署名 / Use and attribution
+
+Moci 有权授权的原创代码采用 [PolyForm Noncommercial License 1.0.0](LICENSE)。非商业 Mod 可以调用接口。分发代码或编译结果时，向接收者提供许可全文或官方链接，并保留 [NOTICE.md](NOTICE.md) 中的必需声明。中文说明也在该文件中。
+
+Original code that Moci can license is offered under [PolyForm Noncommercial 1.0.0](LICENSE). Noncommercial mods may use the APIs. When distributing covered code or binaries, provide the license text or its official URL and pass on the required notice in [NOTICE.md](NOTICE.md).
+
+**Moci 的美术资源禁止商用。** 非商业 Mod 可直接引用玩家另行安装的 MechLib 中的贴图，无需申请。将原图或改图放进自己的 Mod 或补丁前，须先取得 Moci 明确的书面同意，免费发布也一样。
+
+**Commercial use of Moci’s artwork is prohibited.** Noncommercial mods may reference textures directly from a separately installed copy of MechLib without asking. Including original or modified artwork in your own mod or patch requires Moci’s prior express written permission, even for free releases.
+
+[素材使用许可 / Asset terms](ASSET-LICENSE.md) · [作者署名 / Credits](CREDITS.md) · [第三方声明 / Third-party notices](THIRD-PARTY-NOTICES.md)
+
 ## 安装与构建
 
 玩家：将发布 ZIP 中的「Moci的贴膜盾前置」目录放进游戏 mods 并启用。mod ID 仍为 `moci_filmshield`，改名不会改变依赖标识；不要同时安装两个同 ID 的副本。使用本次 Moci 更新时必须同时安装本前置。不要只更新 Moci 的 JAR 而漏掉 mod_info.json 和前置。
@@ -26,7 +38,7 @@
 
 IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项目和 `MociShipPack` 工件。工件布局只保留 `moci` 模块编译输出，不要添加前置依赖的解压内容。旧配置曾把前置类编译到本体的 `target/classes`，切换时需要一次 clean；仅重新生成 JAR 不会清除这些旧 class。前置只使用自己的 `build.ps1` 独立生成 `FilmShield.jar`。
 
-运行 `./package.ps1` 构建并生成 `releases/Moci的贴膜盾前置-1.0.0.zip`；已完成构建时可加 `-SkipBuild`。游戏用发布包包含 mod_info.json、jars、data、graphics，以及 README、使用说明、AGENTS.md、接入与兼容说明和接入示例。源码、测试和验证记录随源码仓库提供。
+运行 `./package.ps1` 构建并生成 `releases/Moci的贴膜盾前置-1.0.0.zip`；已完成构建时可加 `-SkipBuild`。游戏用发布包包含 mod_info.json、jars、data、graphics，以及 README、使用说明、AGENTS.md、接入与兼容说明、接入示例、两份许可、NOTICE.md、署名及第三方声明。源码、测试和验证记录随源码仓库提供。
 
 ## 接入方式
 
@@ -95,6 +107,10 @@ IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项�
 遇到整船色块、黑盾或效果消失时，请保留从启动、进入战斗到异常发生后的完整 starsector.log，并注明舰体、敌我、首次出现时机和是否自行恢复。请勿只截取 shader ready：它只证明初始化成功，不证明之后每次绘制都正常。
 
 ## 1.0.0 贴膜效果
+
+素材使用许可更新至 1.1。美术禁止商用。非商业 Mod 可直接引用玩家已安装的 MechLib 贴图，随包附带原图或改图须先取得 Moci 明确的书面同意。
+
+2026-12-16 文档更新。发布包增加 PolyForm Noncommercial License 1.0.0 原文、中文说明、必需声明、素材使用许可、作者署名及第三方声明。游戏功能和文件接口保持不变。
 
 - 常驻贴膜以单向波向外扩散（前沿锐利、尾迹渐隐、扫过处点亮六边形网格），每轮由护盾中心蓄光后放出；平时保留一层淡薄膜。颜色随幅能变化。
 - 外缘发光：舰体轮廓外侧一圈柔光、内侧一道贴边细线，宽度按碰撞半径在 2～8 像素之间换算，外扩波经过时边缘增亮。需要 GraphicsLib 允许离屏缓冲；可在 `data/config/filmshield.json` 用 `enableEdgeGlow` 关闭。
