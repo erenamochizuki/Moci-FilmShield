@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | mod ID | `moci_filmshield`（常量 `FilmShield.MOD_ID`） |
-| 版本 / API 主版本 | `1.0.0` / `1`（`FilmShield.API_VERSION`） |
+| 版本 / API 主版本 | `1.1.0` / `1`（`FilmShield.API_VERSION`） |
 | 游戏 / Java | Starsector 0.98 / Java 17 |
 | 运行依赖 | LazyLib（`lw_lazylib`）、GraphicsLib（`shaderLib`）。不依赖 Moci、MagicLib、LunaLib |
 | 公共包 | `org.moci.filmshield.api`（`FilmShield`、`FilmShieldProvider`、`ShieldProfile`、`ShieldVisual`、`ShieldHit`、`ShieldHooks`） |
@@ -20,7 +20,7 @@
 
 ### 必做
 
-1. 接入方 `mod_info.json` 的 `dependencies` 加：`{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.0.0"}`。
+1. 接入方 `mod_info.json` 的 `dependencies` 加：`{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.1.0"}`。
 2. 编译 classpath 加 `FilmShield.jar`；**不要**把它或 `org/moci/filmshield/**` 打进接入方自己的 jar。
 3. 接入用的船插必须实现 `FilmShieldProvider`（继承 `FilmShieldHullmod` 会自动带上）。没有这个标记的船插不参加选择。
 
@@ -110,7 +110,7 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 | `labels(title, on, off, hudOn, hudOff)` | 贴膜盾 / 激活 / 关闭 / FIELD: ON / FIELD: OFF | |
 | `modifierId(String)` | `filmshield_absorb` | 非空。**接入方应改成自己的前缀** |
 | `hooks(ShieldHooks)` | `ShieldHooks.NONE` | 不能为 null |
-| `nativeShieldArc(float)` | 0 | 0～360，否则 `IllegalArgumentException`。只在初始化时写一次 |
+| `nativeShieldArc(float)` | 原版控制 360，外控 0 | 0～360，否则 `IllegalArgumentException`。只在初始化时写一次 |
 | `preserveNativeShieldArc()` | — | 不写原版盾角 |
 | `preserveNativeShield()` | — | **只能配 `EXTERNAL`**，否则 `build()` 抛异常。保留原版盾的角度、半径、外观和朝向 |
 | `suppressSpecLessModuleProjectiles(boolean)` | false | 继承母舰贴膜的模块被没有 projectile spec 的弹丸（非导弹、非爆炸）击中时，照常吸收但不产生幅能 |
@@ -149,12 +149,12 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 - `FilmShield.detach` 不会还原原版护盾参数（盾角、半径、颜色、绘制开关）。不要在运行时热拆在场舰船；要改装配就重建舰船。
 - 选择在舰船创建时按 `ShipVariantAPI.getHullMods()` 顺序确定（含 builtIn，跳过 suppressed）；不是 mod 加载顺序，也不是装配界面的显示顺序。战斗中改船插列表不会热切换。
 - 原版模式（`NATIVE_SHIELD`）遇到无原版护盾的船只记警告、返回不起作用的控制器；无原版护盾的设计用 `EXTERNAL`。
-- 原版盾角非 0 时，打在原版盾上的命中（`shieldHit=true`）由原版结算，贴膜跳过，`ShieldHooks` 也不会被调用。
+- 原版盾角非 0 时，打在原版盾上的命中（`shieldHit=true`）由原版结算，贴膜不重复加幅能，`ShieldHooks` 也不会被调用。
 - 渲染相关开关（`shouldRender`、`data/config/filmshield.json`）只能关画面，不能关防御。
 
 ### 接入后自查
 
-- [ ] `mod_info.json` 依赖版本是 `1.0.0`
+- [ ] `mod_info.json` 依赖版本是 `1.1.0`
 - [ ] 接入方 jar 里没有 `org/moci/filmshield/`
 - [ ] 船插类实现了 `FilmShieldProvider`，`hull_mods.csv` 的 `script` 列指向它
 - [ ] 所有副作用都在选择判断之后

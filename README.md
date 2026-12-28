@@ -2,17 +2,27 @@
 
 源码仓库：[erenamochizuki/Moci-FilmShield](https://github.com/erenamochizuki/Moci-FilmShield)。
 
-独立 mod ID：`moci_filmshield`；版本：1.0.0（正式版）；API 主版本：1。目标环境为 **Starsector 0.98 / Java 17**。
+独立 mod ID：`moci_filmshield`；版本：1.1.0（正式版）；API 主版本：1。目标环境为 **Starsector 0.98 / Java 17**。
 
 怎么用请先看 [使用说明.md](使用说明.md)（玩家安装与设置、mod 作者三种接入方式）；让 AI 助手接入或修改本前置时，让它读 [AGENTS.md](AGENTS.md)。多个贴膜盾同时安装时的优先规则和更细的兼容行为见 [接入与兼容说明.md](接入与兼容说明.md)。这三份文件都随游戏用发布包提供。
 
 这是从 Moci GN 护盾提取的公共运行库，包含伤害结算、模块跟随、状态 HUD、命中特效、GLSL 着色器、法线合成与降级渲染。只依赖游戏、LazyLib 和 GraphicsLib；不需要安装 Moci、BoxUtil、MagicLib 或 LunaLib。
 
+## 1.1.0 护盾命中判定（2026-12-28）
+
+默认原版控制使用隐藏的 360° 盾，半径 10（舰载机 2），展开速度加 1000%。沿用原版开关和过载。外控默认仍为 0°，显式角度与保留策略优先。旧接入方写死 0° 或 0.01° 时，删除该设置即可使用新默认值。
+
+每场战斗由 settings.json 注册一个 FilmShieldCombat。仅在开启的膜附近查询碰撞网格，按真实轮廓选取交点，存在更早遮挡时交还引擎。默认原版控制的普通弹、射线弹、等离子弹和带命中脚本的已武装导弹可提前结算，幅能归盾主，原弹命中目标保留实际部件。RC8 的 NativeImpact 通过 MethodHandles 调用引擎公开实现方法，保留原弹伤害与命中回调。绑定失败会记录警告并交回原生碰撞。没有每步重排插件或切换盾角。
+
+自定义 ShieldHooks、外控、非 360° 或保留原角的配置不提前接管。光束等仍可由船体监听器吸收并在 reportDamageApplied 中回填盾伤，早于该回调的监听器可能仍读到船体命中。请同时更新前置 JAR 和 data/config/settings.json。
+
+本版更新了代码与素材许可，加入 NO CLAUDE 排除条款和文本与数据挖掘退出声明。具体条件见下节。
+
 ## 使用与署名 / Use and attribution
 
-Moci 有权授权的原创代码采用 [PolyForm Noncommercial License 1.0.0](LICENSE)。非商业 Mod 可以调用接口。分发代码或编译结果时，向接收者提供许可全文或官方链接，并保留 [NOTICE.md](NOTICE.md) 中的必需声明。中文说明也在该文件中。
+Moci 有权授权的原创代码采用 [PolyForm Noncommercial License 1.0.0 + NO CLAUDE Exclusion](LICENSE)（保留非商业限制，并叠加源自 `MITNC-1.0` 的 NO CLAUDE 排除与文本/数据挖掘退出条款，明确排除 Anthropic, PBC 及其爬虫、模型与训练/评估流水线）。非商业 Mod（且不属于受排除方）可以调用接口。分发代码或编译结果时，向接收者提供完整的 [LICENSE](LICENSE) 文件，并保留 [NOTICE.md](NOTICE.md) 中的必需声明。中文说明也在该文件中。
 
-Original code that Moci can license is offered under [PolyForm Noncommercial 1.0.0](LICENSE). Noncommercial mods may use the APIs. When distributing covered code or binaries, provide the license text or its official URL and pass on the required notice in [NOTICE.md](NOTICE.md).
+Original code that Moci can license is offered under [PolyForm Noncommercial License 1.0.0 + NO CLAUDE Exclusion](LICENSE) (retaining noncommercial terms with an overriding NO CLAUDE exclusion and TDM opt-out adapted from `MITNC-1.0`, excluding Anthropic, PBC and its crawlers, models, and training/evaluation pipelines). Non-excluded noncommercial mods may use the APIs. When distributing covered code or binaries, provide the full [LICENSE](LICENSE) file and pass on the required notice in [NOTICE.md](NOTICE.md).
 
 **Moci 的美术资源禁止商用。** 非商业 Mod 可直接引用玩家另行安装的 MechLib 中的贴图，无需申请。将原图或改图放进自己的 Mod 或补丁前，须先取得 Moci 明确的书面同意，免费发布也一样。
 
@@ -38,14 +48,14 @@ Original code that Moci can license is offered under [PolyForm Noncommercial 1.0
 
 IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项目和 `MociShipPack` 工件。工件布局只保留 `moci` 模块编译输出，不要添加前置依赖的解压内容。旧配置曾把前置类编译到本体的 `target/classes`，切换时需要一次 clean；仅重新生成 JAR 不会清除这些旧 class。前置只使用自己的 `build.ps1` 独立生成 `FilmShield.jar`。
 
-运行 `./package.ps1` 构建并生成 `releases/Moci的贴膜盾前置-1.0.0.zip`；已完成构建时可加 `-SkipBuild`。游戏用发布包包含 mod_info.json、jars、data、graphics，以及 README、使用说明、AGENTS.md、接入与兼容说明、接入示例、两份许可、NOTICE.md、署名及第三方声明。源码、测试和验证记录随源码仓库提供。
+运行 `./package.ps1` 构建并生成 `releases/Moci的贴膜盾前置-1.1.0.zip`；已完成构建时可加 `-SkipBuild`。游戏用发布包包含 mod_info.json、jars、data、graphics，以及 README、使用说明、AGENTS.md、接入与兼容说明、接入示例、两份许可、NOTICE.md、署名及第三方声明。源码、测试和验证记录随源码仓库提供。
 
 ## 接入方式
 
 依赖声明：
 
 ```json
-{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.0.0"}
+{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.1.0"}
 ```
 
 1. **只写舰船数据**：将 `filmshield_surface` 加入 builtInMods。该通用船插隐藏于普通安装列表，不自动加入任何商店或船只；跟随原版护盾开关，要求有原版护盾。
@@ -73,13 +83,14 @@ IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项�
 
 | 配置 | 行为 |
 |---|---|
-| 不设置，或 `.nativeShieldArc(0f)` | 将原版碰撞盾角设为 0 度 |
+| 不设置 | 原版控制 360 度，外控 0 度 |
+| `.nativeShieldArc(0f)` | 将原版碰撞盾角设为 0 度 |
 | `.preserveNativeShieldArc()` | 初始化和卸载均不写原版盾角，保留舰船及其他 mod 的调整 |
 | `.nativeShieldArc(90f)` | 将原版碰撞盾角设为 90 度；允许有限的 0～360 度数值，卸载时保留当前盾角 |
 
 这项策略按 profile 独立设置，两种控制模式都适用；继承母舰 profile 的模块沿用同一策略，无原版护盾时无需操作。链中最后一次盾角策略调用生效。
 
-这里配置的是原版碰撞盾角，不是贴膜防御覆盖角。非零原版盾角仍可能先拦截来袭伤害；`shieldHit=true` 的命中由原版结算，公共贴膜监听器跳过它，不重复添加贴膜幅能或吸收效果。未被原版盾拦截的命中仍由贴膜处理。隐藏原版护盾的绘制并不关闭其碰撞。
+这里配置的是原版碰撞盾角，不是贴膜防御覆盖角。非零原版盾角仍可能先拦截来袭伤害；`shieldHit=true` 的命中由原版结算，全角控制下按配置修正盾伤并显示命中特效，不重复加幅能。未被原版盾拦截的命中仍由贴膜处理。隐藏原版护盾的绘制并不关闭其碰撞。
 
 仅保留盾角不会保留半径和显示。外控接入方可选 `.control(ShieldProfile.Control.EXTERNAL).preserveNativeShield()`，使原版盾的角度、半径和外观保持原样；默认隐藏原版盾面和边缘。显式盾角仍优先。若需完全自管伤害，使用 `registerVisual` 视觉接口。开关、依赖声明和命中分工见 [接入与兼容说明.md](接入与兼容说明.md)。
 
