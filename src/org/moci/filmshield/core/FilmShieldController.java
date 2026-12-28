@@ -13,8 +13,8 @@ import org.lazywizard.lazylib.VectorUtils;
 import org.lwjgl.util.vector.Vector2f;
 import org.moci.filmshield.api.*;
 
-/** Surface interception engine. Native collision is disabled by default, configurable per profile. */
-public class FilmShieldController implements DamageTakenModifier, AdvanceableListener, ShieldVisual {
+/** Surface interception engine. Native control uses a small omnidirectional shield. */
+public class FilmShieldController implements DamageTakenModifier, DamageListener, AdvanceableListener, ShieldVisual {
     public static final String KEY="filmshield_absorb";
     public static final Color TEXT_COLOR=new Color(255,155,255,255);
     public static final Color JITTER_COLOR=new Color(155,155,255,75);
@@ -65,11 +65,19 @@ public class FilmShieldController implements DamageTakenModifier, AdvanceableLis
         FilmShield.claim(this);
         init(ship);
     }
+    private static final String UNFOLD="moci_filmshield_unfold";
+    boolean fullControl() {
+        return profile.control==ShieldProfile.Control.NATIVE_SHIELD && profile.overrideNativeShieldArc
+                && profile.nativeShieldArc==360f;
+    }
     public void init(ShipAPI ignored) {
         if(originalShield!=null) {
             if(profile.overrideNativeShieldArc) originalShield.setArc(profile.nativeShieldArc);
             if(!profile.preserveNativeShield) {
-                originalShield.setRadius(Math.max(10f,ship.getCollisionRadius()-ship.getHullSize().ordinal()*10f));
+                if(fullControl()) {
+                    originalShield.setRadius(ship.isFighter()?2f:10f);
+                    ship.getMutableStats().getShieldUnfoldRateMult().modifyPercent(UNFOLD,1000f);
+                } else originalShield.setRadius(Math.max(10f,ship.getCollisionRadius()-ship.getHullSize().ordinal()*10f));
                 originalShield.setSkipRendering(true);
                 originalShield.setInnerColor(new Color(0,0,0,0));
                 originalShield.setRingColor(new Color(0,0,0,0));
@@ -85,7 +93,7 @@ public class FilmShieldController implements DamageTakenModifier, AdvanceableLis
     /** External mode starts disabled. Ship systems/AI decide when it is enabled. */
     public void setEnabled(boolean value) { enabled=value; }
     public boolean isEnabled() { return enabled; }
-    private ShipAPI fluxOwner() {
+    ShipAPI fluxOwner() {
         if(profile.followParent&&ship.isStationModule()&&ship.getParentStation()!=null) {
             FilmShieldController parent=FilmShield.find(ship.getParentStation());
             if(parent!=null&&parent.profile.id.equals(profile.id)&&Objects.equals(parent.hullmodId,hullmodId))
@@ -130,7 +138,18 @@ public class FilmShieldController implements DamageTakenModifier, AdvanceableLis
         damage.getModifier().unmodify(profile.modifierId);
         // Finish the preceding absorbed hit before any following bypass hit can alter armor.
         finishArmorRestore();
-        if(target!=ship||shieldHit) return null;
+        if(target!=ship) return null;
+        HitEvent event=beginEvent(param,damage);
+        if(shieldHit) {
+            if(fullControl()&&isActive()) {
+                float scale=profile.fluxPerDamage;
+                if(damage.getType()==DamageType.FRAGMENTATION) scale*=profile.fragmentationMultiplier;
+                if(scale!=1f) damage.getModifier().modifyMult(profile.modifierId,scale);
+                showImpact(point,param,damage,damage.getDamage()*damage.getType().getShieldMult(),false);
+                return scale==1f?null:profile.modifierId;
+            }
+            return null;
+        }
         // EMP 按命中逐次决定：原版在监听器之后才按 getEmpDamageTakenMult 结算本次命中的 EMP（0.98a applyDamageInner），
         // 被吸收的命中免疫，放行打到船体的命中照常吃 EMP。advance 里按状态设的每帧值只作底线。
         if(!isActive()) { allowEmp(); return null; }
@@ -158,9 +177,21 @@ public class FilmShieldController implements DamageTakenModifier, AdvanceableLis
         // 原版软幅能只要会超过上限就整笔拒收（不加幅能也不过载），而原版护盾受击时加幅能不做上限检查，
         // 超出就过载（0.98a Ship 的护盾受击分支）。被拒收时改按硬幅能再加一次：超出上限即过载，
         // 否则接近满幅时光束等软幅能命中会被吸收却不加幅能，舰船对光束无敌。
+        float capacity=Math.max(0f,tracker.getMaxFlux()-tracker.getCurrFlux());
         if(!tracker.increaseFlux(flux,hard)&&!hard) tracker.increaseFlux(flux,true);
         damage.getModifier().modifyMult(profile.modifierId,0.0001f); // Engine requires a nonzero damage multiplier.
         modifiedDamage.add(damage);
+        event.converted=true;
+        event.flux=flux;
+        event.excess=Math.max(0f,flux-capacity);
+        showImpact(point,param,damage,flux,true);
+        profile.hooks.onAbsorbed(ship,param,flux,hard);
+        ship.getMutableStats().getEmpDamageTakenMult().modifyMult(profile.modifierId,0f);
+        return profile.modifierId;
+    }
+    private void showImpact(Vector2f point,Object param,DamageAPI damage,float flux,boolean floating) {
+        ShipAPI owner=fluxOwner();
+        boolean beam=param instanceof BeamAPI||damage.isDps();
         CombatEngineAPI engine=Global.getCombatEngine();
         if(point!=null&&engine!=null) {
             if(param instanceof DamagingProjectileAPI) createHitRipple(point,owner.getVelocity(),flux,damage.getType(),
@@ -169,13 +200,58 @@ public class FilmShieldController implements DamageTakenModifier, AdvanceableLis
                 if(hits.size()>=128) hits.remove(0);
                 hits.add(createHit(point,beam?0.8f:1f,MathUtils.clamp(flux*(beam?0.5f:0.25f),10f,40f)));
             }
-            engine.addFloatingDamageText(point,flux,TEXT_COLOR,ship,damage.getStats()==null?null:damage.getStats().getEntity());
+            if(floating) engine.addFloatingDamageText(point,flux,TEXT_COLOR,ship,damage.getStats()==null?null:damage.getStats().getEntity());
         }
-        profile.hooks.onAbsorbed(ship,param,flux,hard);
-        ship.getMutableStats().getEmpDamageTakenMult().modifyMult(profile.modifierId,0f);
-        return profile.modifierId;
     }
+
+    // RC8 reads the result after DamageListener callbacks to choose the projectile's onHit flag.
+    // Do not let a nested applyDamage borrow the outer hit's result.
+    private static final class HitEvent {
+        Object param;
+        DamageAPI damage;
+        boolean converted;
+        float flux, excess;
+    }
+    private final ArrayList<HitEvent> events=new ArrayList<>();
+    private int depth;
+    private HitEvent beginEvent(Object param,DamageAPI damage) {
+        if(depth==events.size()) events.add(new HitEvent());
+        HitEvent event=events.get(depth++);
+        event.param=param;
+        event.damage=damage;
+        event.converted=false;
+        return event;
+    }
+    private void clearEvents() {
+        while(depth>0) {
+            HitEvent e=events.get(--depth);
+            e.param=null;
+            e.damage=null;
+        }
+    }
+    @Override public void reportDamageApplied(Object source,CombatEntityAPI target,ApplyDamageResultAPI result) {
+        if(target!=ship||depth==0) return;
+        HitEvent e=events.get(depth-1);
+        Object param=ship.getParamAboutToApplyDamage();
+        if(param!=null&&param!=e.param) return;
+        depth--;
+        DamageAPI damage=e.damage;
+        e.damage=null;
+        e.param=null;
+        if(!e.converted||result==null) return;
+        result.setType(damage.getType());
+        result.setDps(damage.isDps());
+        result.setDamageToHull(0f);
+        result.setTotalDamageToArmor(0f);
+        result.setDamageToPrimaryArmorCell(0f);
+        result.setEmpDamage(0f);
+        // RC8 uses > 0 even for a fully absorbed hit at the flux cap.
+        result.setDamageToShields(Math.max(0.001f,e.flux-e.excess));
+        result.setOverMaxDamageToShields(e.excess);
+    }
+
     @Override public void advance(float amount) {
+        clearEvents();
         if(disposed) return;
         // 暂停自动离场清理：部署预推进时，新舰也可能带有 wasRemoved 标记。
         // if(!ship.isAlive()||ship.isHulk()||ship.wasRemoved()) { dispose(); return; }
@@ -216,6 +292,8 @@ public class FilmShieldController implements DamageTakenModifier, AdvanceableLis
         if(disposed) return;
         finishArmorRestore();
         disposed=true;
+        clearEvents();
+        if(fullControl()&&originalShield!=null) ship.getMutableStats().getShieldUnfoldRateMult().unmodify(UNFOLD);
         for(DamageAPI damage:modifiedDamage) damage.getModifier().unmodify(profile.modifierId);
         modifiedDamage.clear(); hits.clear(); lastBeamHitTime.clear();
         ship.getMutableStats().getEmpDamageTakenMult().unmodify(profile.modifierId);

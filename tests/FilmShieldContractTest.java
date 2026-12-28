@@ -207,7 +207,7 @@ public final class FilmShieldContractTest {
         for(float invalid:new float[]{-1f,360.1f,Float.NaN,Float.POSITIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.MAX_VALUE})
             reject(()->ShieldProfile.builder("invalid_arc").nativeShieldArc(invalid),"reject invalid native arc: "+invalid);
         ShieldProfile defaults=ShieldProfile.builder("arc_default").build();
-        check(defaults.overrideNativeShieldArc&&defaults.nativeShieldArc==0f,"legacy profiles still override arc to zero");
+        check(defaults.overrideNativeShieldArc&&defaults.nativeShieldArc==360f,"native film uses a full control arc");
         check(!ShieldProfile.builder("preserve_last").nativeShieldArc(60f).preserveNativeShieldArc().build().overrideNativeShieldArc,
                 "preserve after override wins");
         check(ShieldProfile.builder("override_last").preserveNativeShieldArc().nativeShieldArc(60f).build().overrideNativeShieldArc,
@@ -610,7 +610,7 @@ public final class FilmShieldContractTest {
             winner.modifyDamageTaken(null,h.ship,new Hit().api,null,false);
             near(80,h.flux,"only winner's efficiency applies");
             h.shieldOn=false;check(!winner.isActive(),"inactive winner never enables a runner-up");
-            FilmShield.detach(h.ship);near(0,h.arc,"detach leaves the applied native arc in place");
+            FilmShield.detach(h.ship);near(360,h.arc,"detach leaves the applied native arc in place");
         }
         Hull callbacks=new Hull(true);callbacks.hullmods.addAll(Arrays.asList("vector","red","moci"));
         effects.get("moci").applyEffectsAfterShipCreation(callbacks.ship,"moci");
@@ -771,10 +771,44 @@ public final class FilmShieldContractTest {
      * 测试入口：先清空全局战斗引擎（保证库代码走「非战斗」分支），
      * 再依次跑五个子测试与主流程断言。
      */
+    static void resultTests() {
+        Hull h=new Hull(true);
+        FilmShieldController film=FilmShield.attach(h.ship,ShieldProfile.builder("result").build());
+        Map<String,Object> values=new HashMap<>();
+        var result=proxy(com.fs.starfarer.api.combat.listeners.ApplyDamageResultAPI.class,(m,a)->{
+            if(m.getName().startsWith("set")) values.put(m.getName(),a[0]);
+            return zero(m.getReturnType());
+        });
+        Hit incoming=new Hit();
+        incoming.dps=true;
+        film.modifyDamageTaken(null,h.ship,incoming.api,null,false);
+        film.modifyDamageTaken(null,h.ship,new Hit().api,null,true);
+        film.reportDamageApplied(null,h.ship,result);
+        check(values.isEmpty(),"nested native hit must keep its own result");
+        film.reportDamageApplied(null,h.ship,result);
+        near(8f,(Float)values.get("setDamageToShields"),"fallback beam shield result");
+        check(Boolean.TRUE.equals(values.get("setDps")),"preserve DPS result");
+        for(String field:List.of("DamageToHull","TotalDamageToArmor","DamageToPrimaryArmorCell","EmpDamage"))
+            near(0f,(Float)values.get("set"+field),"converted "+field);
+        h.flux=h.maxFlux-10f;
+        film.modifyDamageTaken(null,h.ship,new Hit().api,null,false);
+        film.reportDamageApplied(null,h.ship,result);
+        near(10f,(Float)values.get("setDamageToShields"),"capacity applied");
+        near(70f,(Float)values.get("setOverMaxDamageToShields"),"overflow reported separately");
+        values.clear();
+        h.shieldOn=false;
+        film.modifyDamageTaken(null,h.ship,new Hit().api,null,false);
+        film.reportDamageApplied(null,h.ship,result);
+        check(values.isEmpty(),"unprotected contact left untouched");
+        FilmShield.detach(h.ship);
+        near(1f,h.mutable.getShieldUnfoldRateMult().getModifiedValue(),"unfold bonus removed on detach");
+    }
+
     public static void main(String[] args) throws Exception {
         Global.setCombatEngine(null);
         // —— 子测试一~二：原版盾角改写、无盾船警告 ——
         nativeArcTests();
+        resultTests();
         shieldlessNativeTests();
         controlModeArmorTests();
         fluxCapAndReopenTests();
@@ -811,10 +845,12 @@ public final class FilmShieldContractTest {
         check(h.custom.isEmpty()&&h.listeners.isEmpty(),"detach removes ownership/listener");near(1,melee.modifier.getModifiedValue(),"detach cleans shared damage modifier");
         // —— NATIVE 模式：隐藏原版碰撞盾、保留原版通量效率、拆下不写回原版护盾参数 ——
         Hull nativeHull=new Hull(true);FilmShieldController nativeController=FilmShield.attach(nativeHull.ship,ShieldProfile.builder("native").build());
-        near(0,nativeHull.arc,"native collision shield hidden");check(nativeHull.skip,"native render hidden");
+        near(360,nativeHull.arc,"native full coverage");
+        near(10,nativeHull.radius,"control shield inside the hull");
+        near(11,nativeHull.mutable.getShieldUnfoldRateMult().getModifiedValue(),"unfold +1000 percent");check(nativeHull.skip,"native render hidden");
         nativeController.modifyDamageTaken(null,nativeHull.ship,new Hit().api,null,false);near(80,nativeHull.flux,"native hull efficiency retained");
         nativeHull.shieldOn=false;check(!nativeController.isActive(),"native toggle respected");FilmShield.detach(nativeHull.ship);
-        near(0,nativeHull.arc,"detach does not write the native arc back");near(80,nativeHull.radius,"detach does not write the native radius back");
+        near(360,nativeHull.arc,"detach does not write the native arc back");near(10,nativeHull.radius,"detach does not write the native radius back");
         check(nativeHull.skip&&nativeHull.inner.getAlpha()==0,"detach does not write rendering/colors back");
         // —— 模块跟随：子模块继承母舰的开关，但通量记在母舰头上；母舰拆下时子模块一起清理 ——
         Hull parent=new Hull(false),module=new Hull(false);module.parent=parent.ship;parent.modules.add(module.ship);

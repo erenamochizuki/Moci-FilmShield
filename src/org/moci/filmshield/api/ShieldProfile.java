@@ -24,7 +24,7 @@ public final class ShieldProfile {
         hudActiveText=b.hudOn; hudInactiveText=b.hudOff; modifierId=b.modifierId;
         fluxPerDamage=b.flux; fragmentationMultiplier=b.frag; followParent=b.parent;
         preserveNativeShield=b.preserveNativeShield;
-        overrideNativeShieldArc=b.overrideArc!=null ? b.overrideArc : !preserveNativeShield; nativeShieldArc=b.nativeArc;
+        overrideNativeShieldArc=b.overrideArc!=null ? b.overrideArc : !preserveNativeShield; nativeShieldArc=b.overrideArc==null && control==Control.NATIVE_SHIELD ? 360f : b.nativeArc;
         showStatus=b.status; suppressSpecLessModuleProjectiles=b.suppress;
         lowColor=b.low; highColor=b.high; hooks=b.hooks;
     }
@@ -50,7 +50,7 @@ public final class ShieldProfile {
         public Builder control(Control v) { control=v; return this; }
         /** EXTERNAL only. Do not resize, hide or recolor the native shield; keep its arc unless explicitly configured. */
         public Builder preserveNativeShield() { preserveNativeShield=true; return this; }
-        /** Override the native collision arc in degrees [0, 360]. Legacy profiles default to 0.
+        /** Override the native collision arc in degrees [0, 360]. Native defaults to 360 degrees. External defaults to zero.
          * Nonzero arcs can intercept hits before the film shield; native shield hits use native settlement.
          * Applies to either control mode when a ShieldAPI exists; does not change film coverage or rendering.
          */

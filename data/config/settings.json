@@ -1,4 +1,7 @@
 {
+  "plugins": {
+    "moci_filmshield_intercept": "org.moci.filmshield.core.FilmShieldCombat"
+  },
   "graphics": {
     "fx": {
       "filmshield_surface": "graphics/fx/filmshield_surface.png",
