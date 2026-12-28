@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | mod ID | `moci_filmshield`（常量 `FilmShield.MOD_ID`） |
-| 版本 / API 主版本 | `1.1.0` / `1`（`FilmShield.API_VERSION`） |
+| 版本 / API 主版本 | `1.1.1` / `1`（`FilmShield.API_VERSION`） |
 | 游戏 / Java | Starsector 0.98 / Java 17 |
 | 运行依赖 | LazyLib（`lw_lazylib`）、GraphicsLib（`shaderLib`）。不依赖 Moci、MagicLib、LunaLib |
 | 公共包 | `org.moci.filmshield.api`（`FilmShield`、`FilmShieldProvider`、`ShieldProfile`、`ShieldVisual`、`ShieldHit`、`ShieldHooks`） |
@@ -20,7 +20,7 @@
 
 ### 必做
 
-1. 接入方 `mod_info.json` 的 `dependencies` 加：`{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.1.0"}`。
+1. 接入方 `mod_info.json` 的 `dependencies` 加：`{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.1.1"}`。
 2. 编译 classpath 加 `FilmShield.jar`；**不要**把它或 `org/moci/filmshield/**` 打进接入方自己的 jar。
 3. 接入用的船插必须实现 `FilmShieldProvider`（继承 `FilmShieldHullmod` 会自动带上）。没有这个标记的船插不参加选择。
 
@@ -154,7 +154,7 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 
 ### 接入后自查
 
-- [ ] `mod_info.json` 依赖版本是 `1.1.0`
+- [ ] `mod_info.json` 依赖版本是 `1.1.1`
 - [ ] 接入方 jar 里没有 `org/moci/filmshield/`
 - [ ] 船插类实现了 `FilmShieldProvider`，`hull_mods.csv` 的 `script` 列指向它
 - [ ] 所有副作用都在选择判断之后
