@@ -79,8 +79,7 @@ public final class FilmShieldCombat extends BaseEveryFrameCombatPlugin {
         while(it.hasNext()) {
             if(!(it.next() instanceof DamagingProjectileAPI p)||p.didDamage()||p.isExpired()
                     ||!collides(p,piece)||sameShip(p.getSource(),piece)||p.getDamageAmount()<=0f) continue;
-            if(p instanceof MissileAPI m&&(!m.isArmed()||m.isFizzling()||m.getSpec()==null
-                    ||m.getSpec().getOnHitEffect()==null)) continue;
+            if(p instanceof MissileAPI m&&!directMissile(m)) continue;
             List<CombatEntityAPI> damaged=p.getDamagedAlready();
             if(damaged!=null&&damaged.contains(piece)) continue;
             if(film.fluxOwner()!=piece&&film.getProfile().suppressSpecLessModuleProjectiles
@@ -101,6 +100,16 @@ public final class FilmShieldCombat extends BaseEveryFrameCombatPlugin {
             hit.film=film;
             hit.point=point;
         }
+    }
+
+    private static boolean directMissile(MissileAPI missile) {
+        if(!missile.isArmed()||missile.isFizzling()) return false;
+        var spec=missile.getSpec();
+        if(spec==null) return false;
+        // Squall 一类直击导弹通过 onFire 给发射舰注册伤害回调，无需 onHit。
+        // 保留已有命中脚本的处理，近炸、布雷和独立爆炸伤害仍交给原版。
+        return spec.getOnHitEffect()!=null || (!missile.isMine() && spec.getExplosionSpec()==null
+                && spec.getOnFireClassName()!=null && !spec.getOnFireClassName().isBlank());
     }
 
     private static boolean sameShip(ShipAPI a,ShipAPI b) {
@@ -187,10 +196,33 @@ public final class FilmShieldCombat extends BaseEveryFrameCombatPlugin {
                 best=d;
             }
         }
-        if(nearest==null&&target instanceof ShipAPI ship&&ship.isPointInBounds(p.getLocation())
-                &&(p.getSource()==null||!p.getSource().isFighter()||p.getElapsed()*p.getMoveSpeed()>50f))
-            return new Vector2f(p.getLocation());
+        if(nearest==null&&target instanceof ShipAPI ship) {
+            if(p.getSpawnType()==ProjectileSpawnType.BALLISTIC_AS_BEAM)
+                return movingRayInside(ship,p);
+            if(ship.isPointInBounds(p.getLocation())
+                    &&(p.getSource()==null||!p.getSource().isFighter()||p.getElapsed()*p.getMoveSpeed()>50f))
+                return new Vector2f(p.getLocation());
+        }
         return nearest;
+    }
+
+    // 0.98a-RC8 的 MovingRay 可从尾端向前 50 点检查船内命中，即使弹体本身短于 50。
+    // 只补原版离散采样点，不能外推整段轨迹，否则会误伤掠过的薄部件。
+    private Vector2f movingRayInside(ShipAPI ship,DamagingProjectileAPI p) {
+        float speed=p.getMoveSpeed();
+        if(p.didDamage()||p.getElapsed()<=(speed<=50f?0.5f:50f/speed)) return null;
+        if(ship.isPointInBounds(end)) return new Vector2f(end);
+        float len2=distance2(start,end);
+        if(!(len2>0f && len2<2500f)) return null;
+        Vector2f pos=ship.getLocation();
+        float radius=ship.getCollisionRadius();
+        float dx=end.x-start.x,dy=end.y-start.y;
+        float t=Math.max(0f,Math.min(1f,((pos.x-start.x)*dx+(pos.y-start.y)*dy)/len2));
+        float x=start.x+t*dx-pos.x,y=start.y+t*dy-pos.y;
+        if(x*x+y*y>radius*radius) return null;
+        float invLength=1f/(float)Math.sqrt(len2);
+        Vector2f probe=new Vector2f(start.x+dx*invLength*50f,start.y+dy*invLength*50f);
+        return ship.isPointInBounds(probe)?probe:null;
     }
 
     private boolean obstructed(Contact hit) {

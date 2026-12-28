@@ -42,6 +42,7 @@ import com.fs.starfarer.api.graphics.SpriteAPI;
 import org.apache.log4j.Logger;
 
 import org.moci.filmshield.api.*;
+import org.moci.filmshield.core.FilmShieldController;
 import org.moci.filmshield.core.FilmShieldSettings;
 import org.lwjgl.opengl.GLContext;
 
@@ -473,12 +474,29 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         return getSilhouetteExtent(ship, center);
     }
 
-    // 扩散半径取两者较大：护盾视觉半径的标准公式（原版护盾优先，独立GN力场退回碰撞半径），
+    // 全周原生盾缩小后只负责开关和碰撞。用舰体设计尺寸限定绘制范围，避免把长枪管截在控制盾附近。
+    // 独立视觉、外控、保留盾角和覆写视觉半径的控制器沿用原来的半径。
+    private static float visualRadius(ShipAPI ship) {
+        ShieldVisual visual = FilmShield.visual(ship);
+        if (visual == null) return ship.getCollisionRadius();
+        float radius = visual.getRadius(ship);
+        if (!(visual instanceof FilmShieldController controller)) return radius;
+        ShieldProfile profile = controller.getProfile();
+        if (profile.control != ShieldProfile.Control.NATIVE_SHIELD || !profile.overrideNativeShieldArc
+                || profile.nativeShieldArc != 360f || ship.getShield() == null
+                || radius != ship.getShield().getRadius()) return radius;
+        var hull = ship.getHullSpec();
+        var spec = hull == null ? null : hull.getShieldSpec();
+        float design = spec == null ? 0f : spec.getRadius();
+        float base = Math.max(radius, ship.getCollisionRadius());
+        return Float.isFinite(design) ? Math.max(base, design) : base;
+    }
+
+    // 扩散半径取两者较大：护盾视觉半径的标准公式，
     // 以及舰体轮廓离护盾中心最远点的距离。后者把模块和全部武器（装饰、内置都在 getAllWeapons 里）算进去，
     // 让手臂、大型武器伸出去很远的机体（如夜莺 Moci_MSN_04_2）也能被波扫到、不被绘制范围裁掉。
     private float computeSpreadRadius(ShipAPI ship, float extent) {
-        ShieldVisual visual=FilmShield.visual(ship);
-        float radius=visual==null?ship.getCollisionRadius():visual.getRadius(ship);
+        float radius=visualRadius(ship);
         float standard=radius*SPREAD_RADIUS_MULT+SPREAD_RADIUS_PADDING;
         float wanted=Math.max(standard,extent*SPREAD_EXTENT_MULT+SPREAD_EXTENT_PADDING);
         float limit=standard*SPREAD_EXTENT_MAX_MULT;

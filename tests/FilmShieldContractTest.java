@@ -804,7 +804,79 @@ public final class FilmShieldContractTest {
         near(1f,h.mutable.getShieldUnfoldRateMult().getModifiedValue(),"unfold bonus removed on detach");
     }
 
+    // RC8 MovingRay: the 45-unit shot has not crossed the hull yet, but its 50-unit probe has.
+    static void movingRayTests() throws Exception {
+        FilmShieldCombat combat=new FilmShieldCombat();
+        Method path=FilmShieldCombat.class.getDeclaredMethod("path",DamagingProjectileAPI.class);
+        Method intersection=FilmShieldCombat.class.getDeclaredMethod("intersection",CombatEntityAPI.class,DamagingProjectileAPI.class);
+        path.setAccessible(true);
+        intersection.setAccessible(true);
+        Vector2f tail=new Vector2f(0,0),tip=new Vector2f(45,0),center=new Vector2f(70,0);
+        float[] speed={1000f},age={0.3f},radius={30f},low={48f},high={92f};
+        var p=proxy(DamagingProjectileAPI.class,(m,a)->switch(m.getName()) {
+            case "getSpawnType" -> ProjectileSpawnType.BALLISTIC_AS_BEAM;
+            case "getTailEnd" -> tail;
+            case "getLocation" -> tip;
+            case "getMoveSpeed" -> speed[0];
+            case "getElapsed" -> age[0];
+            default -> zero(m.getReturnType());
+        });
+        var bounds=proxy(BoundsAPI.class,(m,a)->m.getName().equals("getSegments")?List.of():zero(m.getReturnType()));
+        var target=proxy(ShipAPI.class,(m,a)->switch(m.getName()) {
+            case "getLocation" -> center;
+            case "getExactBounds" -> bounds;
+            case "getCollisionRadius" -> radius[0];
+            case "isPointInBounds" -> ((Vector2f)a[0]).x>=low[0]&&((Vector2f)a[0]).x<=high[0];
+            default -> zero(m.getReturnType());
+        });
+        check((boolean)path.invoke(combat,p),"moving ray path");
+        Vector2f point=(Vector2f)intersection.invoke(combat,target,p);
+        check(point!=null&&point.x==50f&&point.y==0f,"RC8 inside-bounds probe should contact at 50");
+        check(tail.x==0f&&tip.x==45f,"do not move projectile endpoints");
+        radius[0]=22f;
+        check(intersection.invoke(combat,target,p)==null,"original segment must touch the collision circle");
+        radius[0]=30f;high[0]=49f;
+        check(intersection.invoke(combat,target,p)==null,"no synthetic segment across a thin target");
+        high[0]=92f;age[0]=0.05f;
+        check(intersection.invoke(combat,target,p)==null,"probe inactive at arming threshold");
+        speed[0]=40f;age[0]=.5f;
+        check(intersection.invoke(combat,target,p)==null,"slow ray needs more than half a second");
+        age[0]=.51f;
+        check(intersection.invoke(combat,target,p)!=null,"slow ray becomes eligible");
+        tip.set(tail);
+        path.invoke(combat,p);
+        check(intersection.invoke(combat,target,p)==null,"zero-length ray cannot generate a contact");
+    }
+
+    static void directMissileTests() throws Exception {
+        Method eligible=FilmShieldCombat.class.getDeclaredMethod("directMissile",MissileAPI.class);
+        eligible.setAccessible(true);
+        Map<String,Object> values=new HashMap<>();
+        values.put("isArmed",true);
+        values.put("getOnFireClassName","com.fs.starfarer.api.impl.combat.SquallOnFireEffect");
+        values.put("getSpec",proxy(MissileSpecAPI.class,(m,a)->values.getOrDefault(m.getName(),zero(m.getReturnType()))));
+        var missile=proxy(MissileAPI.class,(m,a)->values.getOrDefault(m.getName(),zero(m.getReturnType())));
+        check((boolean)eligible.invoke(null,missile),"Squall registers shield bonus on fire without an onHit script");
+        values.put("isArmed",false);
+        check(!(boolean)eligible.invoke(null,missile),"do not intercept unarmed missiles");
+        values.put("isArmed",true);
+        values.put("isFizzling",true);
+        check(!(boolean)eligible.invoke(null,missile),"do not intercept fizzling missiles");
+        values.remove("isFizzling");
+        values.put("isMine",true);
+        check(!(boolean)eligible.invoke(null,missile),"onFire does not turn a mine into a direct hit");
+        values.remove("isMine");
+        values.put("getExplosionSpec",new DamagingExplosionSpec(.2f,60f,30f,100f,0f,
+                CollisionClass.MISSILE_NO_FF,CollisionClass.MISSILE_NO_FF,1f,1f,1f,0,Color.WHITE,Color.WHITE));
+        check(!(boolean)eligible.invoke(null,missile),"onFire does not bypass a damaging explosion");
+        values.remove("getExplosionSpec");
+        values.remove("getOnFireClassName");
+        check(!(boolean)eligible.invoke(null,missile),"unscripted missiles retain the existing fallback");
+    }
+
     public static void main(String[] args) throws Exception {
+        movingRayTests();
+        directMissileTests();
         Global.setCombatEngine(null);
         // —— 子测试一~二：原版盾角改写、无盾船警告 ——
         nativeArcTests();
