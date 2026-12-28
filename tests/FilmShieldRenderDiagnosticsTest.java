@@ -1,14 +1,17 @@
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.combat.*;
 import com.fs.starfarer.api.graphics.SpriteAPI;
+import com.fs.starfarer.api.loading.WeaponSlotAPI;
 import java.lang.reflect.*;
 import java.util.*;
 import org.apache.log4j.*;
 import org.apache.log4j.spi.LoggingEvent;
+import org.lwjgl.util.vector.Vector2f;
+import org.moci.filmshield.api.*;
 import org.moci.filmshield.core.FilmShieldSettings;
 import org.moci.filmshield.render.FilmShieldRenderer;
 
-/** Log-only coverage; no GL context is created or claimed to be tested. */
+/** Render diagnostics and world-space geometry. No GL context is needed. */
 public class FilmShieldRenderDiagnosticsTest {
     static int checks;
     static final List<String> lines=new ArrayList<>();
@@ -21,8 +24,60 @@ public class FilmShieldRenderDiagnosticsTest {
     static void set(Object target,String name,Object value) throws Exception {
         Field f=FilmShieldRenderer.class.getDeclaredField(name); f.setAccessible(true); f.set(target,value);
     }
-    static void call(Object target,String method,Class<?>[] types,Object... args) throws Exception {
-        Method m=FilmShieldRenderer.class.getDeclaredMethod(method,types);m.setAccessible(true);m.invoke(target,args);
+    static Object call(Object target,String method,Class<?>[] types,Object... args) throws Exception {
+        Method m=FilmShieldRenderer.class.getDeclaredMethod(method,types);m.setAccessible(true);return m.invoke(target,args);
+    }
+    static void spreadTests(FilmShieldRenderer renderer) throws Exception {
+        // Nightingale-sized hull with a barrel-only built-in. The mount alone is 255 units from the center.
+        var hull=new FilmShieldContractTest.Hull(true);
+        var spec=FilmShieldContractTest.proxy(ShipHullSpecAPI.ShieldSpecAPI.class,(m,a)->
+                m.getName().equals("getRadius") ? 197f : delegate(m,hull.hullSpec.getShieldSpec(),a));
+        var hullSpec=FilmShieldContractTest.proxy(ShipHullSpecAPI.class,(m,a)->
+                m.getName().equals("getShieldSpec") ? spec : delegate(m,hull.hullSpec,a));
+        var barrel=FilmShieldContractTest.proxy(SpriteAPI.class,(m,a)->switch(m.getName()) {
+            case "getWidth" -> 400f;
+            case "getHeight" -> 20f;
+            case "getCenterX" -> 200f;
+            case "getCenterY" -> 10f;
+            default -> FilmShieldContractTest.zero(m.getReturnType());
+        });
+        var slot=FilmShieldContractTest.proxy(WeaponSlotAPI.class,(m,a)->
+                m.getName().equals("isBuiltIn") ? true : FilmShieldContractTest.zero(m.getReturnType()));
+        var weapon=FilmShieldContractTest.proxy(WeaponAPI.class,(m,a)->switch(m.getName()) {
+            case "getBarrelSpriteAPI" -> barrel;
+            case "getSlot" -> slot;
+            case "getLocation" -> new Vector2f(255f,0f);
+            default -> FilmShieldContractTest.zero(m.getReturnType());
+        });
+        var ship=FilmShieldContractTest.proxy(ShipAPI.class,(m,a)->switch(m.getName()) {
+            case "getAllWeapons" -> List.of(weapon);
+            case "getHullSpec" -> hullSpec;
+            case "getCollisionRadius" -> 96f;
+            default -> delegate(m,hull.ship,a);
+        });
+        FilmShield.attach(ship,ShieldProfile.builder("spread").build());
+        int writes=hull.appearanceWrites;
+        float spread=(float)call(renderer,"getSpreadRadius",new Class<?>[]{ShipAPI.class},ship);
+        check(spread>455f,"native film must reach the barrel tip, actual "+spread);
+        check(hull.radius==10f && hull.arc==360f && hull.appearanceWrites==writes,
+                "drawing must not enlarge or rewrite the control shield");
+        Class<?>[] geometry={ShipAPI.class,float.class};
+        float capped=(float)call(renderer,"computeSpreadRadius",geometry,ship,1_000_000f);
+        check(Math.abs(capped-716f)<.01f,"runaway extent still capped relative to design radius");
+
+        var external=new FilmShieldContractTest.Hull(true);
+        external.radius=10f;
+        FilmShield.attach(external.ship,ShieldProfile.builder("external")
+                .control(ShieldProfile.Control.EXTERNAL).preserveNativeShield().nativeShieldArc(360f).build());
+        check((float)call(renderer,"computeSpreadRadius",geometry,external.ship,0f)==62f,
+                "external control keeps its own radius even with a small 360 degree shield");
+        var custom=new FilmShieldContractTest.Hull(true);
+        FilmShield.registerVisual(custom.ship,new ShieldVisual() {
+            public boolean isActive() { return true; }
+            public float getRadius(ShipAPI ignored) { return 25f; }
+        });
+        check((float)call(renderer,"computeSpreadRadius",geometry,custom.ship,0f)==80f,
+                "visual-only provider keeps its custom radius");
     }
     public static void main(String[] args) throws Exception {
         CombatEngineAPI old=Global.getCombatEngine();
@@ -80,6 +135,7 @@ public class FilmShieldRenderDiagnosticsTest {
             FilmShieldRenderer second=new FilmShieldRenderer();
             call(second,"diagnosticWarning",warningTypes,"test_error","new combat",null);
             check(count("test_error ")==2,"new combat can report same warning again");
+            spreadTests(r);
             System.out.println("FilmShield render diagnostic checks passed: "+checks);
         } finally {
             logger.removeAppender(capture);logger.setLevel(level);

@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | mod ID | `moci_filmshield`（常量 `FilmShield.MOD_ID`） |
-| 版本 / API 主版本 | `1.1.0` / `1`（`FilmShield.API_VERSION`） |
+| 版本 / API 主版本 | `1.1.1` / `1`（`FilmShield.API_VERSION`） |
 | 游戏 / Java | Starsector 0.98 / Java 17 |
 | 运行依赖 | LazyLib（`lw_lazylib`）、GraphicsLib（`shaderLib`）。不依赖 Moci、MagicLib、LunaLib |
 | 公共包 | `org.moci.filmshield.api`（`FilmShield`、`FilmShieldProvider`、`ShieldProfile`、`ShieldVisual`、`ShieldHit`、`ShieldHooks`） |
@@ -20,7 +20,7 @@
 
 ### 必做
 
-1. 接入方 `mod_info.json` 的 `dependencies` 加：`{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.1.0"}`。
+1. 接入方 `mod_info.json` 的 `dependencies` 加：`{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.1.1"}`。
 2. 编译 classpath 加 `FilmShield.jar`；**不要**把它或 `org/moci/filmshield/**` 打进接入方自己的 jar。
 3. 接入用的船插必须实现 `FilmShieldProvider`（继承 `FilmShieldHullmod` 会自动带上）。没有这个标记的船插不参加选择。
 
@@ -154,7 +154,7 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 
 ### 接入后自查
 
-- [ ] `mod_info.json` 依赖版本是 `1.1.0`
+- [ ] `mod_info.json` 依赖版本是 `1.1.1`
 - [ ] 接入方 jar 里没有 `org/moci/filmshield/`
 - [ ] 船插类实现了 `FilmShieldProvider`，`hull_mods.csv` 的 `script` 列指向它
 - [ ] 所有副作用都在选择判断之后
@@ -175,9 +175,18 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 
 需要 JDK 17、Maven，以及放在 `-LibDirectory`（默认上级 `lib/`）里的 `starfarer.api.jar`、`lwjgl.jar`、`lwjgl_util.jar`、`LazyLib.jar`、`Graphics.jar`、`log4j-1.2.9.jar`、`json.jar`。这些第三方文件、编译产物和发布包都不进 git。测试在 `tests/`，只用游戏接口替身，不需要启动游戏。
 
+### 旧版方法兼容
+
+贴膜盾是多个 Mod 共用的前置。升级时尽量让旧接入方的 JAR 无需重新编译即可继续运行，旧源码也能原样编译。
+
+- 保护 `org.moci.filmshield.api`、`FilmShieldHullmod` 的继承与覆写入口，以及 `FilmShieldController` 等供接入方直接使用的方法。保留原包名、类名、方法名、参数类型与顺序、返回类型、可见性和静态或实例调用方式。
+- 同一 API 主版本内不得改变已有方法的含义。新功能优先增加重载或新方法。需要改名或调整参数时，保留旧签名并转调新实现，沿用旧默认值、返回含义和回调时机。弃用时用 `@Deprecated` 和 Javadoc 标明替代入口。给 `ShieldHooks`、`ShieldVisual` 等外部实现的接口增加方法时必须提供兼容的 `default` 实现。
+- 重构私有方法前，搜索已知接入方和回归脚本中的直接引用及反射字符串。能迁移的调用改走公开入口，暂时无法迁移且确有外部依赖时尽量保留转发方法。新测试优先通过公开入口验证实际行为。
+- 改动接入接口时，对照旧版正式发布的 JAR，分别验证旧接入方源码能用新版编译、用旧版编译的接入方能直接在新版运行。执行受影响的方法并核对结果，记录验证版本和未覆盖项。
+- 确实无法兼容时，先说明受影响的旧签名、接入方和迁移方案。破坏性改动必须提升 API 主版本 `FilmShield.API_VERSION`，并更新[接入与兼容说明](接入与兼容说明.md)和版本记录。
+
 ### 规则
 
-- **API 兼容**：`api` 包只能加带默认实现的方法；不得改变已有方法的含义。破坏性改动必须提升 API 主版本。
 - **着色器**（`data/shaders/*.frag|*.vert`，`#version 110`）：
   - 整个文件只用 ASCII，**注释也不能有中文**，否则 NVIDIA 驱动编译失败、特效整段不显示。
   - 能写成乘法就不用除法：除以常数写成乘倒数；变量除数重复用到时先算一次倒数。
