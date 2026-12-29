@@ -2,7 +2,7 @@
   "id": "moci_filmshield",
   "name": "Moci的贴膜盾前置",
   "author": "Moci",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "为支持模组提供贴合舰体轮廓的表层护盾渲染、受击反馈与战斗状态指示。通用前置库，不直接修改原版舰船，可随时在既有存档中启用。",
   "gameVersion": "0.98",
   "dependencies": [
