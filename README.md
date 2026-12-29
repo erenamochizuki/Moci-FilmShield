@@ -2,11 +2,20 @@
 
 源码仓库：[erenamochizuki/Moci-FilmShield](https://github.com/erenamochizuki/Moci-FilmShield)。
 
-独立 mod ID：`moci_filmshield`；版本：1.1.1（正式版）；API 主版本：1。目标环境为 **Starsector 0.98 / Java 17**。
+独立 mod ID：`moci_filmshield`；版本：1.2.0（正式版）；API 主版本：1。目标环境为 **Starsector 0.98 / Java 17**。
 
 怎么用请先看 [使用说明.md](使用说明.md)（玩家安装与设置、mod 作者三种接入方式）；让 AI 助手接入或修改本前置时，让它读 [AGENTS.md](AGENTS.md)。多个贴膜盾同时安装时的优先规则和更细的兼容行为见 [接入与兼容说明.md](接入与兼容说明.md)。这三份文件都随游戏用发布包提供。
 
 这是从 Moci GN 护盾提取的公共运行库，包含伤害结算、模块跟随、状态 HUD、命中特效、GLSL 着色器、法线合成与降级渲染。只依赖游戏、LazyLib 和 GraphicsLib；不需要安装 Moci、BoxUtil、MagicLib 或 LunaLib。
+
+## 1.2.0 贴膜合批与法线开关（2026-12-29）
+
+- 缓存舰上的武器名单，逐帧读取位置、贴图、隐藏与损坏状态。更换舰体或变体对象时立即重建名单，兼容同一变体内改装的定期刷新间隔为 0.5 秒战斗时间。
+- 舰旁的状态文字复用原字体贴图，缓存常用排版，并合并绘制不互相遮挡的标签和实心指示块。保留原字距、透明度和前后顺序。
+- 支持 OpenGL 3.3 和离屏缓冲时，默认对舰体、模块、武器底座、枪管、主体、法线、扩散波、受击和发光使用实例化绘制。轮廓可能重叠时按原顺序分批。无法使用这条路径时保留逐舰绘制。
+- 安装了 LunaLib 的玩家可在 **Moci的贴膜盾前置 → 贴膜盾法线起伏** 关闭法线，下一场战斗生效。默认开启。开关只影响本前置，不会更改 GraphicsLib 和其他模组的全局设置。
+- 使用本次构建应一起更新 JAR、`data/config/` 和 `data/shaders/`。仅替换 JAR 会缺少合批着色器。API 主版本仍为 1，伤害、护盾控制、动画时序、颜色和发光宽度沿用原版。
+- 复现方法与测试结果见源码仓库的 `VALIDATION.md`。
 
 ## 1.1.1 短射线弹、Squall 与贴膜范围（2026-12-28）
 
@@ -38,7 +47,7 @@ Original code that Moci can license is offered under [PolyForm Noncommercial Lic
 
 玩家：将发布 ZIP 中的「Moci的贴膜盾前置」目录放进游戏 mods 并启用。mod ID 仍为 `moci_filmshield`，改名不会改变依赖标识；不要同时安装两个同 ID 的副本。使用本次 Moci 更新时必须同时安装本前置。不要只更新 Moci 的 JAR 而漏掉 mod_info.json 和前置。
 
-开发者：本目录是独立源码工程。运行 `./build.ps1` 会独立编译、执行合约测试并生成 `jars/FilmShield.jar`，之后才是可加载的 mod 目录。源码仓库不包含游戏/第三方依赖、编译产物或发布 ZIP。构建需要 JDK 17、Maven，以及合法取得的 `starfarer.api.jar`、`lwjgl.jar`、`lwjgl_util.jar`、`LazyLib.jar`、`Graphics.jar`、`log4j-1.2.9.jar`、`json.jar`。
+开发者：本目录是独立源码工程。运行 `./build.ps1` 会独立编译、执行合约测试并生成 `jars/FilmShield.jar`，之后才是可加载的 mod 目录。源码仓库不包含游戏/第三方依赖、编译产物或发布 ZIP。构建需要 JDK 17、Maven，以及合法取得的 `starfarer.api.jar`、`lwjgl.jar`、`lwjgl_util.jar`、`LazyLib.jar`、`Graphics.jar`、`log4j-1.2.9.jar`、`json.jar` 和编译可选设置接口用的 `LunaLib.jar`。LunaLib 不打入成品，运行时仍可省略。
 
 脚本默认使用本工作区的 Java/Maven 和上级 `lib/`，独立克隆后可指定自己的工具与依赖位置：
 
@@ -52,14 +61,14 @@ Original code that Moci can license is offered under [PolyForm Noncommercial Lic
 
 IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项目和 `MociShipPack` 工件。工件布局只保留 `moci` 模块编译输出，不要添加前置依赖的解压内容。旧配置曾把前置类编译到本体的 `target/classes`，切换时需要一次 clean；仅重新生成 JAR 不会清除这些旧 class。前置只使用自己的 `build.ps1` 独立生成 `FilmShield.jar`。
 
-运行 `./package.ps1` 构建并生成 `releases/Moci的贴膜盾前置-1.1.1.zip`；已完成构建时可加 `-SkipBuild`。游戏用发布包包含 mod_info.json、jars、data、graphics，以及 README、使用说明、AGENTS.md、接入与兼容说明、接入示例、两份许可、NOTICE.md、署名及第三方声明。源码、测试和验证记录随源码仓库提供。
+运行 `./package.ps1` 构建并生成 `releases/Moci的贴膜盾前置-1.2.0.zip`；已完成构建时可加 `-SkipBuild`。游戏用发布包包含 mod_info.json、jars、data、graphics，以及 README、使用说明、AGENTS.md、接入与兼容说明、接入示例、两份许可、NOTICE.md、署名及第三方声明。源码、测试和验证记录随源码仓库提供。
 
 ## 接入方式
 
 依赖声明：
 
 ```json
-{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.1.1"}
+{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.2.0"}
 ```
 
 1. **只写舰船数据**：将 `filmshield_surface` 加入 builtInMods。该通用船插隐藏于普通安装列表，不自动加入任何商店或船只；跟随原版护盾开关，要求有原版护盾。
@@ -115,7 +124,7 @@ IDEA 用户更新这套配置后，先重新加载 Maven 项目，再重建项�
 
 - Moci 本体的 [Moci_GNShieldDiag]：每场战斗版本信息；每艘 GN 盾或 GN 力场舰入场时的 registration result=success/failed/disabled/not_selected，包含舰体、实例 ID、阵营、选中船插、监听器、visual、渲染器和 UI 登记。GN 力场没有公共 FilmShieldController 属于正常接入方式，检查 fieldListener 和 visual。services_ready 表示渲染器与对应 UI 登记均已观察到；晚于入场两秒仍缺失时报警。
 - [GN_SHIELD]：记录着色器就绪、初始化异常和颜色 uniform 缺失。
-- [FILMSHIELD_RENDER]：渲染器登记、首次渲染的显卡/OpenGL/GLSL/模板缓冲信息、着色器尝试次数和 uniform 位置；每舰首次可见且激活绘制时记录 path=shader 或 path=fixed_pipeline，路径改变时再记录。舰船离开屏幕或未开盾时没有 ship_render，不应据此认定注册失败。
+- [FILMSHIELD_RENDER]：渲染器登记、首次渲染的显卡/OpenGL/GLSL/模板缓冲信息、着色器尝试次数和 uniform 位置；合批可用时记录 `instancing ready`。每舰首次可见且激活绘制时记录 path=shader 或 path=fixed_pipeline 及 instanced，路径改变时再记录。舰船离开屏幕或未开盾时没有 ship_render，不应据此认定注册失败。
 - 同一渲染器中的 program_state_mismatch、texture_invalid、stencil_unavailable、VBO/法线缓冲异常各只警告一次；程序和纹理状态最多每战斗秒抽查一次。不会读取并清空其他渲染器的 OpenGL 错误队列。
 - [FILMSHIELD_SHADER]：保留编译/链接错误原文，补充加载路径、实际加载的顶点/片段源码 SHA-256、共享程序复用和失效重编译记录，用于识别旧资源或其他 mod 对同路径资源的覆盖。
 
@@ -143,7 +152,7 @@ Moci 保留船插 ID `Moci_GNShield`、原有 moci_ms 安装限制、专属文�
 
 Moci 的 0.25 额外破片系数和旧 modifier ID 由本体 profile 指定；公共默认不重复附加破片折减。Moci LunaLib 性能开关继续控制 Moci 的视觉；其他接入方默认读取 data/config/filmshield.json。所有性能开关只控制渲染，不能关闭伤害防御。
 
-Moci 的旧贴图仍被灵能辉光等内容引用，保留这些资源与旧设置键；前置使用自己命名的资源，不依赖这些旧文件。原有 Moci GN 着色器文件保留作旧内容兼容，但新共享渲染器只读 data/shaders/filmshield.*。
+Moci 的旧贴图仍被灵能辉光等内容引用，保留这些资源与旧设置键；前置使用自己命名的资源，不依赖这些旧文件。原有 Moci GN 着色器文件保留作旧内容兼容，共享渲染器读取 `data/shaders/filmshield.*` 和 `data/shaders/filmshield_parts.*`。
 
 兼容范围：本仓库调用点已经重新编译，旧船插 ID 和数据引用保留。不能承诺其他 mod 已编译代码对旧渲染器继承关系、受保护方法或嵌套类型的完整二进制兼容；这类调用应改为公共 API 并重编译。存档加载和旧战斗场景尚需实机验证。
 

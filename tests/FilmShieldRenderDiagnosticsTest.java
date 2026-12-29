@@ -1,4 +1,5 @@
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.combat.*;
 import com.fs.starfarer.api.graphics.SpriteAPI;
 import com.fs.starfarer.api.loading.WeaponSlotAPI;
@@ -7,6 +8,9 @@ import java.util.*;
 import org.apache.log4j.*;
 import org.apache.log4j.spi.LoggingEvent;
 import org.lwjgl.util.vector.Vector2f;
+import org.dark.shaders.util.TextureData.ObjectType;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.moci.filmshield.api.*;
 import org.moci.filmshield.core.FilmShieldSettings;
 import org.moci.filmshield.render.FilmShieldRenderer;
@@ -79,6 +83,128 @@ public class FilmShieldRenderDiagnosticsTest {
         check((float)call(renderer,"computeSpreadRadius",geometry,custom.ship,0f)==80f,
                 "visual-only provider keeps its custom radius");
     }
+    static void normalRegistryTests(FilmShieldRenderer renderer) throws Exception {
+        SettingsAPI old = Global.getSettings();
+        int[] calls = new int[3];
+        SpriteAPI normal = FilmShieldContractTest.proxy(SpriteAPI.class, (m,a) -> switch (m.getName()) {
+            case "getTextureId" -> 991;
+            case "getHeight" -> 32f;
+            default -> FilmShieldContractTest.zero(m.getReturnType());
+        });
+        var csv = new JSONArray()
+                .put(new JSONObject().put("map","normal").put("id","demo").put("type","turretbarrel")
+                        .put("frame",2).put("path","demobarrel.png"))
+                .put(new JSONObject().put("map","surface").put("id","unused").put("type","ship")
+                        .put("path","unused.png"));
+        try {
+            Global.setSettings(FilmShieldContractTest.proxy(SettingsAPI.class, (m,a) -> switch (m.getName()) {
+                case "loadCSV" -> { calls[0]++; yield csv; }
+                case "getSprite" -> { calls[1]++; yield calls[2] == 0 ? null : normal; }
+                case "loadTexture" -> {
+                    check(a[0].equals("demobarrel.png"), "only load the selected barrel");
+                    calls[2]++;
+                    yield null;
+                }
+                default -> FilmShieldContractTest.zero(m.getReturnType());
+            }));
+            FilmShield.registerNormalTextureDataCSV("data/fixture.csv");
+            FilmShield.registerNormalTextureDataCSV("data/fixture.csv");
+            check(Arrays.equals(calls,new int[]{1,0,0}),"CSV registration never touches textures");
+            Class<?>[] types = {String.class, ObjectType.class, int.class};
+            String lookup = "getRegisteredFallbackNormalSprite";
+            check(call(renderer, lookup, types, "unused", ObjectType.SHIP, 0) == null, "ignore surface rows");
+            check(call(renderer, lookup, types, "demo", ObjectType.TURRET_BARREL, 0) == null, "match animation frame");
+            FilmShieldRenderer.setRegisteredNormalFallbackEnabled(false);
+            check(call(renderer, lookup, types, "demo", ObjectType.TURRET_BARREL, 2) == null, "registry opt-out");
+            check(calls[1] == 0 && calls[2] == 0, "no texture access for disabled and unmatched data");
+            FilmShieldRenderer.setRegisteredNormalFallbackEnabled(true);
+            for (int i=0; i<3; i++)
+                check(call(renderer, lookup, types, "demo", ObjectType.TURRET_BARREL, 2) == normal, "lazy sprite lookup");
+            check(Arrays.equals(calls,new int[]{1,2,1}),"resolve sprite once per battle");
+        } finally {
+            FilmShieldRenderer.setRegisteredNormalFallbackEnabled(true);
+            Global.setSettings(old);
+        }
+    }
+
+    static void animationTests() throws Exception {
+        var hull = new FilmShieldContractTest.Hull(true);
+        List<ShipAPI> ships = new ArrayList<>();
+        Map<String,Object> data = new HashMap<>();
+        boolean[] paused = {false};
+        Global.setCombatEngine(FilmShieldContractTest.proxy(CombatEngineAPI.class,(m,a)-> switch (m.getName()) {
+            case "getShips" -> ships;
+            case "isPaused" -> paused[0];
+            case "getCustomData" -> data;
+            default -> FilmShieldContractTest.zero(m.getReturnType());
+        }));
+        int[] reads = new int[2];
+        ShipVariantAPI[] variant = {hull.variant};
+        boolean[] disabled = {false};
+        Vector2f mount = new Vector2f(20, 0);
+        var slot = FilmShieldContractTest.proxy(WeaponSlotAPI.class,(m,a) ->
+                m.getName().equals("isBuiltIn") ? true : FilmShieldContractTest.zero(m.getReturnType()));
+        var barrel = FilmShieldContractTest.proxy(SpriteAPI.class,(m,a) -> FilmShieldContractTest.zero(m.getReturnType()));
+        var weapon = FilmShieldContractTest.proxy(WeaponAPI.class,(m,a) -> switch (m.getName()) {
+            case "getLocation" -> mount;
+            case "getSlot" -> slot;
+            case "isDisabled" -> disabled[0];
+            case "getBarrelSpriteAPI" -> barrel;
+            default -> FilmShieldContractTest.zero(m.getReturnType());
+        });
+        ShipAPI ship=FilmShieldContractTest.proxy(ShipAPI.class,(m,a)-> switch(m.getName()) {
+            case "getVariant" -> variant[0];
+            case "getAllWeapons" -> { reads[0]++; yield List.of(weapon); }
+            case "getChildModulesCopy" -> { reads[1]++; yield List.of(); }
+            default -> delegate(m,hull.ship,a);
+        });
+        ships.add(ship);
+        FilmShield.registerVisual(ship, new ShieldVisual() {
+            public boolean isActive() { return hull.shieldOn; }
+        });
+        FilmShieldRenderer renderer = FilmShieldRenderer.getInstance();
+        Class<?>[] type = { ShipAPI.class };
+        renderer.advance(.1f);
+        check((float)call(renderer,"getShieldVisibility",type,ship)==.5f,"halfway through fade in");
+        check(reads[0]==1 && reads[1]==1,"first shape-list read");
+        float first=(float)call(renderer,"getShieldSpreadLevel",type,ship);
+        paused[0]=true;
+        renderer.advance(.3f);
+        check((float)call(renderer,"getShieldSpreadLevel",type,ship)==first && reads[0]==1,"paused animation frozen");
+        paused[0]=false;
+        mount.x = 400f;
+        hull.shieldOn=false;
+        renderer.advance(.05f);
+        check((float)call(renderer,"getCachedSilhouetteExtent",type,ship)==400f,"cached weapon follows live slot");
+        check((float)call(renderer,"getShieldVisibility",type,ship)==.15625f,"fade out from current alpha");
+        hull.shieldOn=true;
+        disabled[0]=true;
+        renderer.advance(.05f);
+        check((float)call(renderer,"getCachedSilhouetteExtent",type,ship)<400f,"disabled weapon disappears immediately");
+        check(reads[0]==1 && reads[1]==3,"stable weapon list with fresh modules");
+        check((float)call(renderer,"getShieldVisibility",type,ship)==.5f,"reopen before fade completes");
+        check((float)call(renderer,"getShieldSpreadLevel",type,ship)>first,"spread continues during fade");
+        hull.phased=true;
+        renderer.advance(.25f);
+        check((float)call(renderer,"getShieldVisibility",type,ship)==0f,"phasing fades the visual");
+        check((float)call(renderer,"getShieldSpreadLevel",type,ship)==0f,"fully faded state removed");
+        hull.phased=false;
+        renderer.advance(.2f);
+        check((float)call(renderer,"getShieldVisibility",type,ship)==1f,"reopened");
+        check(reads[0]==2,"fully faded weapon list was discarded");
+        disabled[0]=false;
+        renderer.advance(.02f);
+        check((float)call(renderer,"getCachedSilhouetteExtent",type,ship)==400f && reads[0]==2,"repair uses live weapon");
+        variant[0]=new FilmShieldContractTest.Hull(true).variant;
+        renderer.advance(.02f);
+        check(reads[0]==3,"variant change invalidates weapon list");
+        renderer.advance(.51f);
+        check(reads[0]==4,"refresh same-variant weapon list periodically");
+        ships.clear();
+        renderer.advance(.1f);
+        check((float)call(renderer,"getShieldVisibility",type,ship)==0f,"removed ship discarded");
+    }
+
     public static void main(String[] args) throws Exception {
         CombatEngineAPI old=Global.getCombatEngine();
         boolean shaders=FilmShieldSettings.enableShaders;
@@ -136,6 +262,8 @@ public class FilmShieldRenderDiagnosticsTest {
             call(second,"diagnosticWarning",warningTypes,"test_error","new combat",null);
             check(count("test_error ")==2,"new combat can report same warning again");
             spreadTests(r);
+            normalRegistryTests(r);
+            animationTests();
             System.out.println("FilmShield render diagnostic checks passed: "+checks);
         } finally {
             logger.removeAppender(capture);logger.setLevel(level);

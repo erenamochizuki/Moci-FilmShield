@@ -57,6 +57,10 @@ public class FilmShieldShaderManager {
      * @return 着色器程序ID，失败返回0
      */
     public int createShader(String vertPath, String fragPath, String shaderKey) {
+        return createShader(vertPath, fragPath, shaderKey, 0);
+    }
+
+    int createShader(String vertPath, String fragPath, String shaderKey, int instanceAttributes) {
         checkOpenGLSupport();
         if (!openGL20Supported) {
             LOG.warn("[FILMSHIELD_SHADER] Skip createShader (OpenGL 2.0 not supported)");
@@ -82,13 +86,17 @@ public class FilmShieldShaderManager {
             // 读取着色器源码
             String vertSource = Global.getSettings().loadText(vertPath);
             String fragSource = Global.getSettings().loadText(fragPath);
+            if (instanceAttributes > 0) {
+                vertSource = instanced(vertSource);
+                fragSource = instanced(fragSource);
+            }
             String vertHash = sourceHash(vertSource), fragHash = sourceHash(fragSource);
             if (reportedSources.add(shaderKey + vertHash + fragHash))
                 LOG.info("[FILMSHIELD_SHADER] source key=" + shaderKey + ", vert=" + vertPath
                         + ", frag=" + fragPath + ", vertSha256=" + vertHash + ", fragSha256=" + fragHash);
             
             // 创建着色器程序
-            int programID = createShaderProgram(vertSource, fragSource);
+            int programID = createShaderProgram(vertSource, fragSource, instanceAttributes);
             
             if (programID != 0) {
                 shaders.put(shaderKey, programID);
@@ -160,7 +168,12 @@ public class FilmShieldShaderManager {
     /**
      * 创建着色器程序
      */
-    private int createShaderProgram(String vertSource, String fragSource) {
+    private static String instanced(String source) {
+        int line = source.indexOf('\n') + 1;
+        return source.substring(0, line) + "#define FILMSHIELD_BATCH 1\n" + source.substring(line);
+    }
+
+    private int createShaderProgram(String vertSource, String fragSource, int instanceAttributes) {
         int programID = GL20.glCreateProgram();
         int vertShader = createShader(vertSource, GL20.GL_VERTEX_SHADER);
         int fragShader = createShader(fragSource, GL20.GL_FRAGMENT_SHADER);
@@ -176,6 +189,10 @@ public class FilmShieldShaderManager {
         // 链接程序
         GL20.glAttachShader(programID, vertShader);
         GL20.glAttachShader(programID, fragShader);
+        if (instanceAttributes > 0) {
+            GL20.glBindAttribLocation(programID, 0, "corner");
+            for (int i = 0; i < instanceAttributes; i++) GL20.glBindAttribLocation(programID, i + 1, "a" + i);
+        }
         GL20.glLinkProgram(programID);
         
         // 检查链接状态

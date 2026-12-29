@@ -36,6 +36,8 @@ import com.fs.starfarer.api.combat.CombatEngineAPI;
 import com.fs.starfarer.api.combat.CombatEngineLayers;
 import com.fs.starfarer.api.combat.CombatEntityAPI;
 import com.fs.starfarer.api.combat.ShipAPI;
+import com.fs.starfarer.api.combat.ShipHullSpecAPI;
+import com.fs.starfarer.api.combat.ShipVariantAPI;
 import com.fs.starfarer.api.combat.ViewportAPI;
 import com.fs.starfarer.api.combat.WeaponAPI;
 import com.fs.starfarer.api.graphics.SpriteAPI;
@@ -114,28 +116,27 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private static final int FLOATS_PER_VERTEX = 4; // 每个顶点4个float (x, y, u, v)
 
     // 法线合成贴图（用于护盾读取舰船/武器法线高低）
-    // 便于对比效果：可直接关闭法线起伏
-    private static final boolean ENABLE_NORMAL_RELIEF = true;
+    private boolean normalSettingRead;
+    private boolean useNormals;
 
     private static final int NORMAL_PASS_TEXTURE_SIZE = 512;
-    private static final float NORMAL_RELIEF_STRENGTH = 3f;
-    private static final float HIT_NORMAL_RELIEF_STRENGTH = 5f;
+    static final float NORMAL_RELIEF_STRENGTH = 3f;
+    static final float HIT_NORMAL_RELIEF_STRENGTH = 5f;
     // 法线起伏的光照方向，在这里归一化好再传给着色器（原先着色器每个像素都 normalize 一次这个常量）
     private static final float NORMAL_LIGHT_RAW_X = 0.35f;
     private static final float NORMAL_LIGHT_RAW_Y = -0.75f;
     private static final float NORMAL_LIGHT_RAW_Z = 0.75f;
     private static final float NORMAL_LIGHT_INV_LEN = (float) (1.0 / Math.sqrt(
             NORMAL_LIGHT_RAW_X * NORMAL_LIGHT_RAW_X + NORMAL_LIGHT_RAW_Y * NORMAL_LIGHT_RAW_Y + NORMAL_LIGHT_RAW_Z * NORMAL_LIGHT_RAW_Z));
-    private static final float NORMAL_LIGHT_DIR_X = NORMAL_LIGHT_RAW_X * NORMAL_LIGHT_INV_LEN;
-    private static final float NORMAL_LIGHT_DIR_Y = NORMAL_LIGHT_RAW_Y * NORMAL_LIGHT_INV_LEN;
-    private static final float NORMAL_LIGHT_DIR_Z = NORMAL_LIGHT_RAW_Z * NORMAL_LIGHT_INV_LEN;
+    static final float NORMAL_LIGHT_DIR_X = NORMAL_LIGHT_RAW_X * NORMAL_LIGHT_INV_LEN;
+    static final float NORMAL_LIGHT_DIR_Y = NORMAL_LIGHT_RAW_Y * NORMAL_LIGHT_INV_LEN;
+    static final float NORMAL_LIGHT_DIR_Z = NORMAL_LIGHT_RAW_Z * NORMAL_LIGHT_INV_LEN;
     private static final float INV_255 = 1f / 255f; // 颜色分量换算到 0..1
     // 进程内共享，见上方 shieldQuadVBO 处的说明
     private static int normalCompositeTexture = -1;
     private static int normalCompositeBuffer = -1;
     private static boolean normalCompositeInitialized = false;
     private static boolean normalCompositeFailed = false; // 建失败后本进程不再重试
-    private static int flatNormalTexture = -1;
 
     // 外缘发光：把船体轮廓（和模板同一套透明度阈值）画进一张贴图，着色器在轮廓边缘采样出柔光
     private static final int SILHOUETTE_TEXTURE_SIZE = 512;
@@ -147,9 +148,9 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private static final float EDGE_GLOW_MAX_RADIUS = 243.5f;
     private static final float EDGE_GLOW_WIDTH_PER_RADIUS =
             (EDGE_GLOW_MAX_WIDTH - EDGE_GLOW_MIN_WIDTH) / (EDGE_GLOW_MAX_RADIUS - EDGE_GLOW_MIN_RADIUS); // 编译期常量
-    private static final float EDGE_GLOW_STRENGTH = 0.8f; // 外缘发光亮度
-    private static final float INV_HIT_UV_SCALE = 1f / 256f; // 受击坐标传给着色器前的缩放（与着色器里的 256 对应）
-    private static final float EDGE_GLOW_QUAD_MARGIN = 1.25f; // 外缘发光方块比“最远点 + 发光宽度”多留的倍数
+    static final float EDGE_GLOW_STRENGTH = 0.8f; // 外缘发光亮度
+    static final float INV_HIT_UV_SCALE = 1f / 256f; // 受击坐标传给着色器前的缩放（与着色器里的 256 对应）
+    static final float EDGE_GLOW_QUAD_MARGIN = 1.25f; // 外缘发光方块比“最远点 + 发光宽度”多留的倍数
     // 进程内共享，见上方 shieldQuadVBO 处的说明
     private static int silhouetteTexture = -1;
     private static int silhouetteBuffer = -1;
@@ -164,9 +165,38 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private static boolean registeredNormalFallbackEnabled = true;
 
     // GN护盾扩散效果系统
-    private final Map<ShipAPI, Float> shieldSpreadProgress = new HashMap<>(); // 记录每艘船当前扩散动画的归一化进度，范围为0到1
-    private final ArrayList<ShipAPI> renderableShieldShips = new ArrayList<>(); // 缓存本帧需要进入护盾渲染流程的舰船列表
-    private static final Map<String, SpriteAPI> registeredFallbackNormalSprites = new HashMap<String, SpriteAPI>(); // 已注册的备用法线贴图，避免重复加载
+    // RC8 每次 getAllWeapons 都扫描所有部件并新建列表。只保留武器引用，不缓存姿态或可见性。
+    private static final class ShieldState {
+        final ShipAPI ship;
+        List<WeaponAPI> weapons;
+        ShipVariantAPI variant;
+        ShipHullSpecAPI hullSpec;
+        float weaponRefresh;
+        List<ShipAPI> modules;
+        float fade, progress, extent, radius, retryAt;
+        boolean drewShapes, drewNormals;
+        float centerX, centerY, offset;
+        int step;
+        ShieldState(ShipAPI ship) { this.ship = ship; }
+
+        void updateWeapons(float amount) {
+            ShipVariantAPI currentVariant = ship.getVariant();
+            ShipHullSpecAPI currentHull = ship.getHullSpec();
+            weaponRefresh -= amount;
+            if (weapons != null && currentVariant == variant && currentHull == hullSpec && weaponRefresh > 0f) return;
+            weapons = ship.getAllWeapons();
+            variant = currentVariant;
+            hullSpec = currentHull;
+            // 兼容在同一变体上直接增删武器的接入方。普通损坏、修理和隐藏仍逐帧判断。
+            weaponRefresh = .5f;
+        }
+    }
+    private int step;
+    private final Map<ShipAPI, ShieldState> states = new java.util.IdentityHashMap<>();
+    private final ArrayList<ShieldState> renderableShieldShips = new ArrayList<>();
+    // Registration often happens before LunaLib is ready. Do not force a load of every optional texture.
+    private static final Map<String, String> normalPaths = new HashMap<>();
+    private final Map<String, SpriteAPI> loadedNormals = new HashMap<>();
     private static final Set<String> registeredFallbackNormalCsvs = new HashSet<String>(); // 已注册过的备用法线CSV，避免重复解析
     private static final float SPREAD_RADIUS_REFERENCE = 120f; // 护盾半径修正的基准值，半径接近它时按基础周期播放
     private static final float INV_SPREAD_RADIUS_REFERENCE = 1f / SPREAD_RADIUS_REFERENCE; // 编译期常量
@@ -174,10 +204,18 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private static final float SPREAD_CYCLE_MIN = 6.5f; // 扩散完整往返周期的最小秒数，防止小船扩散过快
     private static final float SPREAD_CYCLE_MAX = 12.5f; // 扩散完整往返周期的最大秒数，防止大船扩散过慢
     // 轮廓模板透明度阈值：只有接近实色像素才会写入模板
-    private static final float STENCIL_ALPHA_THRESHOLD = 0.8f;
+    static final float STENCIL_ALPHA_THRESHOLD = 0.8f;
 
     // 性能优化配置（从LunaSettings读取）
     private int currentFighterCount = 0; // 当前战场舰载机数量
+
+    // Optional combat-local counters. No timing queries or readback in normal play.
+    private long[] metrics;
+    private final FilmShieldRenderProbe probe = new FilmShieldRenderProbe();
+    private FilmShieldBatch batch;
+    private boolean unsupportedBarrel;
+    private final ArrayList<ShieldState> visible = new ArrayList<>();
+    private SpriteAPI surface, fog;
 
     public FilmShieldRenderer() {
         super();
@@ -259,7 +297,6 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                 normalUniformsAvailable = false;
             }
 
-            initializeFlatNormalTexture();
 
             // 输出着色器管理器统计信息
             shaderManager.printShaderStats();
@@ -331,12 +368,13 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     public void cleanup() {
         // VBO、法线与轮廓的贴图和离屏缓冲、着色器程序都是进程内共享的，跨战斗复用，不在单个渲染器清理时删除
         renderableShieldShips.clear();
-        shieldSpreadProgress.clear();
-        spreadRadiusCache.clear();
-        silhouetteExtentCache.clear();
-        normalRetryAt.clear();
+        visible.clear();
+        batch = null;
+        unsupportedBarrel = false;
+        normalSettingRead = false;
+        states.clear();
+        loadedNormals.clear();
         clampReportedShips.clear();
-        shieldFade.clear();
         reportedRenderPaths.clear();
         diagnosticWarnings.clear();
         shaderInitialized=false;
@@ -357,92 +395,61 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         updateShieldStateCache(amount);
     }
 
+    private static final float SHIELD_FADE_SPEED = 5f; // 0.2 s to fade in or out
+
     private void updateShieldStateCache(float amount) {
         currentFighterCount = 0;
         renderableShieldShips.clear();
-
-        // 本帧还看得见护盾的舰船：开着盾，或者关盾后还在 0.2 秒的熄灭过程里
-        Set<ShipAPI> visibleShieldShipsThisFrame = new HashSet<ShipAPI>();
-
+        visible.clear();
+        step++;
+        float delta = amount * SHIELD_FADE_SPEED;
         for (ShipAPI ship : engine.getShips()) {
-            if (ship.isFighter()) {
-                currentFighterCount++;
+            if (ship.isFighter()) currentFighterCount++;
+            if (!ship.isAlive() || ship.isHulk()) continue;
+            ShieldVisual visual = FilmShield.visual(ship);
+            if (visual == null) continue;
+            ShieldState state = states.get(ship);
+            float fade = state == null ? 0f : state.fade;
+            boolean active = visual.isActive() && !ship.isPhased();
+            fade = active ? Math.min(1f, fade + delta) : Math.max(0f, fade - delta);
+            if (fade <= 0f) continue;
+            if (state == null) {
+                state = new ShieldState(ship);
+                states.put(ship, state);
             }
-
-            if (!ship.isAlive() || ship.isHulk() || !hasGNShield(ship)) {
-                continue;
-            }
-
-            // 模块一般跟着母舰的模板一起画；母舰没有贴膜盾、模块自己装了的，单独当作一艘船画
-            if (!ship.isStationModule() || !hasFilmParent(ship)) {
-                renderableShieldShips.add(ship);
-            }
-
-            // 点亮程度：开盾时往 1 升，关盾时往 0 降，各用 SHIELD_FADE_TIME 秒。
-            // 熄灭途中再开盾，从当前值继续往上升；扩散进度在熄灭期间照常推进，重新点亮时接着走。
-            Float fadeObj = shieldFade.get(ship);
-            float fade = fadeObj != null ? fadeObj : 0f;
-            float step = amount * SHIELD_FADE_SPEED;
-            fade = isShieldActive(ship) ? Math.min(1f, fade + step) : Math.max(0f, fade - step);
-            if (fade <= 0f) {
-                continue;
-            }
-            shieldFade.put(ship, fade);
-            visibleShieldShipsThisFrame.add(ship);
-
-            // 每帧算一次扩散半径（要遍历全部武器），渲染时直接读缓存
-            float extent = computeSilhouetteExtent(ship);
-            silhouetteExtentCache.put(ship, extent);
-            spreadRadiusCache.put(ship, computeSpreadRadius(ship, extent));
-            Float progressObj = shieldSpreadProgress.get(ship);
-            float progress = progressObj != null ? progressObj : 0f;
-            // 统一存储0..1的进度，便于按舰体级别和半径灵活调整周期。
-            progress += amount / getSpreadCycleTime(ship);
-            if (progress >= 1f) {
-                progress -= (float) Math.floor(progress);
-            }
-            shieldSpreadProgress.put(ship, progress);
+            state.step = step;
+            state.fade = fade;
+            state.modules = ship.getChildModulesCopy();
+            state.updateWeapons(amount);
+            state.extent = getSilhouetteExtent(ship, visual.getCenter(ship), state.modules, state.weapons);
+            float radius = computeSpreadRadius(ship, state.extent);
+            state.radius = radius;
+            state.progress += amount / getSpreadCycleTime(ship, radius);
+            if (state.progress >= 1f) state.progress -= (float)Math.floor(state.progress);
+            // Modules still advance their own spread and fade while drawn on the parent.
+            if (!ship.isStationModule() || !hasFilmParent(ship)) renderableShieldShips.add(state);
         }
-
-        // 完全熄灭、阵亡、拆掉贴膜盾的舰船一并清掉
-        shieldFade.keySet().retainAll(visibleShieldShipsThisFrame);
-        shieldSpreadProgress.keySet().retainAll(visibleShieldShipsThisFrame);
-        spreadRadiusCache.keySet().retainAll(visibleShieldShipsThisFrame);
-        silhouetteExtentCache.keySet().retainAll(visibleShieldShipsThisFrame);
-        normalRetryAt.keySet().retainAll(visibleShieldShipsThisFrame);
+        // A dead, detached or fully faded shield must not retain the ship or its last weapon list.
+        for (var it = states.values().iterator(); it.hasNext();) if (it.next().step != step) it.remove();
     }
 
-    private static final float SHIELD_FADE_TIME = 0.2f; // 开盾点亮、关盾熄灭的时长（秒）
-    private static final float SHIELD_FADE_SPEED = 1f / SHIELD_FADE_TIME; // 编译期常量，每帧只乘不除
-    private final Map<ShipAPI, Float> shieldFade = new HashMap<>(); // 每艘船的点亮程度 0..1
-
-    // 护盾当前的显示强度（带平滑缓动），0 表示完全熄灭、不画
     private float getShieldVisibility(ShipAPI ship) {
-        Float fade = shieldFade.get(ship);
-        if (fade == null) {
-            return 0f;
-        }
-        float f = fade;
-        return f * f * (3f - 2f * f);
+        ShieldState state = states.get(ship);
+        return state == null ? 0f : visibility(state.fade);
     }
 
-    private boolean hasGNShield(ShipAPI ship) { return FilmShield.visual(ship)!=null; }
+    private static float visibility(float fade) {
+        return fade * fade * (3f - 2f * fade);
+    }
+
     private boolean hasFilmParent(ShipAPI module) {
-        ShipAPI parent=module.getParentStation();
-        return parent!=null&&parent.isAlive()&&!parent.isHulk()&&hasGNShield(parent);
-    }
-    private boolean isShieldActive(ShipAPI ship) {
-        ShieldVisual visual=FilmShield.visual(ship);
-        return visual!=null&&visual.isActive()&&!ship.isPhased();
+        ShipAPI parent = module.getParentStation();
+        return parent != null && parent.isAlive() && !parent.isHulk() && FilmShield.visual(parent) != null;
     }
 
-    // 读取当前舰船的扩散动画进度，供shader决定扩散带的位置。
     private float getShieldSpreadLevel(ShipAPI ship) {
-        Float progress = shieldSpreadProgress.get(ship);
-        if (progress == null) {
-            return 0f;
-        }
-        return progress;
+        ShieldState state = states.get(ship);
+        return state == null ? 0f : state.progress;
     }
 
     private static final float SPREAD_RADIUS_PADDING = 50f; // 标准扩散半径额外增加的边距
@@ -452,26 +459,20 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private static final float SPREAD_EXTENT_PADDING = 20f;
     private static final float SPREAD_EXTENT_MAX_MULT = 2.5f; // 扩散半径最多取标准公式的倍数
     private static final float MODULE_ATTACH_SLACK = 50f; // 判断模块是否挂在母舰上时多给的余量
-    private final Map<ShipAPI, Float> spreadRadiusCache = new HashMap<>(); // 本帧算好的扩散半径
-    private final Map<ShipAPI, Float> silhouetteExtentCache = new HashMap<>(); // 本帧算好的轮廓最远点（离护盾中心）
-    private final Map<ShipAPI, Float> normalRetryAt = new HashMap<>(); // 没有法线可画的船，下次再试的时间
     private final Set<ShipAPI> clampReportedShips = new HashSet<>(); // 已记过扩散半径截断日志的船
     private static final float NORMAL_RETRY_INTERVAL = 2f;
 
     private float getSpreadRadius(ShipAPI ship) {
-        Float cached = spreadRadiusCache.get(ship);
-        return cached != null ? cached : computeSpreadRadius(ship, getCachedSilhouetteExtent(ship));
+        ShieldState state = states.get(ship);
+        return state == null ? computeSpreadRadius(ship, getCachedSilhouetteExtent(ship)) : state.radius;
     }
 
     private float getCachedSilhouetteExtent(ShipAPI ship) {
-        Float cached = silhouetteExtentCache.get(ship);
-        return cached != null ? cached : computeSilhouetteExtent(ship);
-    }
-
-    private static float computeSilhouetteExtent(ShipAPI ship) {
+        ShieldState state = states.get(ship);
+        if (state != null) return state.extent;
         ShieldVisual visual = FilmShield.visual(ship);
         Vector2f center = visual == null ? ship.getLocation() : visual.getCenter(ship);
-        return getSilhouetteExtent(ship, center);
+        return getSilhouetteExtent(ship, center, ship.getChildModulesCopy(), ship.getAllWeapons());
     }
 
     // 全周原生盾缩小后只负责开关和碰撞。用舰体设计尺寸限定绘制范围，避免把长枪管截在控制盾附近。
@@ -513,21 +514,24 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
 
     // 舰体、模块、武器（底座、主体、枪管）贴图离 center 最远可能到多远（保守上界，宁大勿小）。
     // 只算模板里真正会画的部分，和 groupModulesByTexture / collectShapeWeapons 用同一套筛选。
-    private static float getSilhouetteExtent(ShipAPI ship, Vector2f center) {
+    private static float getSilhouetteExtent(ShipAPI ship, Vector2f center, List<ShipAPI> modules, List<WeaponAPI> weapons) {
         float extent = spriteReach(ship.getSpriteAPI(), ship.getLocation(), center);
-        List<ShipAPI> modules = ship.getChildModulesCopy();
         if (modules != null) {
             for (ShipAPI module : modules) {
                 if (module == null || !module.isAlive() || module.isHulk() || !isModuleAttached(ship, module)) continue;
                 extent = Math.max(extent, spriteReach(module.getSpriteAPI(), module.getLocation(), center));
             }
         }
-        for (WeaponAPI weapon : ship.getAllWeapons()) {
-            if (!shouldRenderWeapon(weapon)) continue;
+        for (WeaponAPI weapon : weapons) {
+            if (!eligibleWeapon(weapon)) continue;
+            SpriteAPI under = weapon.getUnderSpriteAPI(), main = weapon.getSprite(), barrel = weapon.getBarrelSpriteAPI();
+            if (under == null && main == null && barrel == null) continue;
             Vector2f location = weaponRenderLocation(ship, weapon);
-            extent = Math.max(extent, spriteReach(weapon.getUnderSpriteAPI(), location, center));
-            extent = Math.max(extent, spriteReach(weapon.getSprite(), location, center));
-            extent = Math.max(extent, spriteReach(weapon.getBarrelSpriteAPI(), location, center));
+            if (location == null) continue;
+            double distance = distanceFromCenter(location, center);
+            extent = Math.max(extent, spriteReach(under, distance));
+            extent = Math.max(extent, spriteReach(main, distance));
+            extent = Math.max(extent, spriteReach(barrel, distance));
         }
         return extent;
     }
@@ -545,10 +549,19 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     // 支点到 center 的距离 + 半对角线 + 支点偏离贴图中心的距离
     private static float spriteReach(SpriteAPI sprite, Vector2f location, Vector2f center) {
         if (sprite == null || location == null) return 0f;
+        return spriteReach(sprite, distanceFromCenter(location, center));
+    }
+
+    private static double distanceFromCenter(Vector2f location, Vector2f center) {
+        float dx = location.x - center.x, dy = location.y - center.y;
+        return Math.sqrt(dx * dx + dy * dy);
+    }
+
+    private static float spriteReach(SpriteAPI sprite, double distance) {
+        if (sprite == null) return 0f;
         float w = sprite.getWidth(), h = sprite.getHeight();
         float ox = sprite.getCenterX() - w * 0.5f, oy = sprite.getCenterY() - h * 0.5f;
-        float dx = location.x - center.x, dy = location.y - center.y;
-        return (float) (Math.sqrt(dx * dx + dy * dy) + 0.5 * Math.sqrt(w * w + h * h) + Math.sqrt(ox * ox + oy * oy));
+        return (float) (distance + 0.5 * Math.sqrt(w * w + h * h) + Math.sqrt(ox * ox + oy * oy));
     }
 
     // 给不同舰体级别一个基础扩散周期，先拉开大体节奏差异。
@@ -571,8 +584,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     }
 
     // 在舰体级别基础上，再按护盾半径做温和修正，避免大船看起来扩散过快。
-    private float getSpreadCycleTime(ShipAPI ship) {
-        float radius = getSpreadRadius(ship);
+    private float getSpreadCycleTime(ShipAPI ship, float radius) {
         float baseCycle = getBaseSpreadCycleTime(ship); // 当前舰体级别对应的基础周期
         // 大护盾适度拉长周期，缩小不同尺寸舰船在世界空间里的扩散速度差异。
         float radiusScale = (float) Math.pow(radius * INV_SPREAD_RADIUS_REFERENCE, SPREAD_RADIUS_EXPONENT); // 半径修正系数
@@ -600,15 +612,17 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         }
 
         if(getShieldVisibility(ship)<=0f) return null; // 开着盾或还在熄灭过程里
-        ShieldVisual visual=FilmShield.visual(ship);
         float spreadRadius=getSpreadRadius(ship);
-        Vector2f shieldCenter=new Vector2f(visual.getCenter(ship));
-        float offsetDistance=Vector2f.sub(shieldCenter,ship.getLocation(),null).length();
+        Vector2f shieldCenter = new Vector2f(FilmShield.visual(ship).getCenter(ship));
+        float dx = shieldCenter.x - ship.getLocation().x, dy = shieldCenter.y - ship.getLocation().y;
+        float offsetDistance = (float)Math.sqrt(dx * dx + dy * dy);
 
         // 外层quad按护盾直径构建，只额外留少量边距给羽化和法线起伏。
-        float renderSize = Math.max(512f, spreadRadius * 2f + offsetDistance * 2f);
-        renderSize *= 1.1f;
-        return new ShieldRenderData(shieldCenter, renderSize, spreadRadius, getCachedSilhouetteExtent(ship));
+        return new ShieldRenderData(shieldCenter, renderSize(spreadRadius, offsetDistance), spreadRadius, getCachedSilhouetteExtent(ship));
+    }
+
+    private static float renderSize(float radius, float offset) {
+        return Math.max(512f, radius * 2f + offset * 2f) * 1.1f;
     }
 
     private Vector2f computeShieldCenterRelativeToShip(ShipAPI ship, Vector2f shieldCenter) {
@@ -687,13 +701,15 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         // 计算包含模块的总尺寸
         float maxSize = Math.max(ship.getSpriteAPI().getHeight(), ship.getSpriteAPI().getWidth());
 
-        if (ship.getChildModulesCopy() != null) {
-            for (ShipAPI module : ship.getChildModulesCopy()) {
-                if (module.isAlive() && !module.isHulk() && module.getSpriteAPI() != null) {
+        List<ShipAPI> modules = ship.getChildModulesCopy();
+        if (modules != null) {
+            for (ShipAPI module : modules) {
+                if (module != null && module.isAlive() && !module.isHulk() && module.getSpriteAPI() != null
+                        && isModuleAttached(ship, module)) {
                     float moduleSize = Math.max(module.getSpriteAPI().getHeight(), module.getSpriteAPI().getWidth());
-                    float distance = (float) Math.sqrt(
-                            Math.pow(module.getLocation().x - ship.getLocation().x, 2) +
-                                    Math.pow(module.getLocation().y - ship.getLocation().y, 2));
+                    float dx = module.getLocation().x - ship.getLocation().x;
+                    float dy = module.getLocation().y - ship.getLocation().y;
+                    float distance = (float)Math.sqrt(dx * dx + dy * dy);
                     maxSize = Math.max(maxSize, (distance + moduleSize) * 1.2f);
                 }
             }
@@ -702,17 +718,14 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         return maxSize;
     }
 
-    private static boolean shouldRenderWeapon(WeaponAPI weapon) {
-        // 主体、枪管、底座至少有一张贴图（海牛的步枪只在枪管贴图里）
-        if (weapon.getSprite() == null && weapon.getBarrelSpriteAPI() == null && weapon.getUnderSpriteAPI() == null)
-            return false;
-        // 与抽离前的 Moci 渲染一致：停用（受损待修）的武器不参与贴膜遮罩
-        if (weapon.isDisabled())
-            return false;
+    private static boolean eligibleWeapon(WeaponAPI weapon) {
+        var slot = weapon.getSlot();
+        return slot != null && !slot.isHidden() && (slot.isBuiltIn() || slot.isDecorative()) && !weapon.isDisabled();
+    }
 
-        // 只渲染可见的硬点和炮塔武器
-        return !weapon.getSlot().isHidden() &&
-                (weapon.getSlot().isBuiltIn() || weapon.getSlot().isDecorative());
+    private static boolean shouldRenderWeapon(WeaponAPI weapon) {
+        return eligibleWeapon(weapon) && (weapon.getSprite() != null || weapon.getBarrelSpriteAPI() != null
+                || weapon.getUnderSpriteAPI() != null);
     }
 
     /** 模板和轮廓贴图要画外形的武器，两边共用同一份名单，保证判断一致。 */
@@ -728,10 +741,11 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
 
     // 武器的绘制位置：装饰性光束武器按原版加上渲染偏移（大和船体外观 DECO_6 就是这种）
     private static Vector2f weaponRenderLocation(ShipAPI ship, WeaponAPI weapon) {
+        if (!weapon.isDecorative() || !weapon.isBeam()) return weapon.getLocation();
         Vector2f offset = weapon.getRenderOffsetForDecorativeBeamWeaponsOnly();
-        if (weapon.isDecorative() && weapon.isBeam() && offset != null) {
+        if (offset != null) {
             Vector2f rotated = VectorUtils.rotate(offset, ship.getFacing(), new Vector2f());
-            return Vector2f.add(weapon.getLocation(), rotated, new Vector2f());
+            return Vector2f.add(weapon.getLocation(), rotated, rotated);
         }
         return weapon.getLocation();
     }
@@ -740,7 +754,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
      * 画一件武器的完整外形：底座、枪管、主体（和原版一样，枪管用 renderBarrel 处理后坐与多管）。
      * 透明度倍率临时设为 1、画完还原，原因见 renderSilhouetteSprite。
      */
-    private static void renderWeaponShape(ShipAPI ship, WeaponAPI weapon) {
+    private void renderWeaponShape(ShipAPI ship, WeaponAPI weapon) {
         Vector2f location = weaponRenderLocation(ship, weapon);
         SpriteAPI under = weapon.getUnderSpriteAPI();
         if (under != null) {
@@ -756,6 +770,12 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         if (main != null) {
             renderSilhouetteSprite(main, location);
         }
+        if (metrics != null) metrics[3] += validSprite(under) + validSprite(barrel) + validSprite(main);
+    }
+
+    // Empty hardpoint placeholders have a SpriteAPI but no GL texture. Count valid submissions only.
+    private static int validSprite(SpriteAPI sprite) {
+        return sprite != null && sprite.getTextureId() > 0 && sprite.getWidth() != 0 && sprite.getHeight() != 0 ? 1 : 0;
     }
 
     /**
@@ -765,9 +785,10 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     private Map<Integer, ArrayList<ShipAPI>> groupModulesByTexture(ShipAPI ship) {
         Map<Integer, ArrayList<ShipAPI>> modulesByTexture = new HashMap<Integer, ArrayList<ShipAPI>>();
 
-        if (ship.getChildModulesCopy() != null) {
-            for (ShipAPI module : ship.getChildModulesCopy()) {
-                if (module.getSpriteAPI() != null && module.isAlive() && !module.isHulk() && isModuleAttached(ship, module)) {
+        List<ShipAPI> modules = ship.getChildModulesCopy();
+        if (modules != null) {
+            for (ShipAPI module : modules) {
+                if (module != null && module.getSpriteAPI() != null && module.isAlive() && !module.isHulk() && isModuleAttached(ship, module)) {
                     int textureId = module.getSpriteAPI().getTextureId();
 
                     ArrayList<ShipAPI> moduleList = modulesByTexture.get(textureId);
@@ -880,24 +901,14 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
     }
 
-    private void initializeFlatNormalTexture() {
-        if (flatNormalTexture != -1) {
-            return;
-        }
-
-        flatNormalTexture = GL11.glGenTextures();
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, flatNormalTexture);
-
-        ByteBuffer normalPixel = BufferUtils.createByteBuffer(3);
-        normalPixel.put((byte) 128).put((byte) 128).put((byte) 255);
-        normalPixel.flip();
-
-        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGB8, 1, 1, 0,
-                GL11.GL_RGB, GL11.GL_UNSIGNED_BYTE, normalPixel);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL11.GL_CLAMP);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL11.GL_CLAMP);
+    private static void releaseNormalBuffer() {
+        if (!normalCompositeInitialized) return;
+        if (ShaderLib.useBufferCore()) GL30.glDeleteFramebuffers(normalCompositeBuffer);
+        else if (ShaderLib.useBufferARB()) ARBFramebufferObject.glDeleteFramebuffers(normalCompositeBuffer);
+        else EXTFramebufferObject.glDeleteFramebuffersEXT(normalCompositeBuffer);
+        GL11.glDeleteTextures(normalCompositeTexture);
+        normalCompositeInitialized = false;
+        normalCompositeBuffer = normalCompositeTexture = -1;
     }
 
     private void initializeNormalCompositeBuffer() {
@@ -1036,6 +1047,10 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             for (WeaponAPI weapon : shapeWeapons) {
                 renderWeaponShape(ship, weapon);
             }
+            if (metrics != null) {
+                metrics[3]++;
+                for (var modules : modulesByTexture.values()) metrics[3] += modules.size();
+            }
         } finally {
             GL11.glMatrixMode(GL11.GL_PROJECTION);
             GL11.glPopMatrix();
@@ -1156,36 +1171,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         normalSprite.setCenter(originalSprite.getCenterX(), originalSprite.getCenterY());
         normalSprite.setAlphaMult(alpha);
         normalSprite.renderAtCenter(location.x, location.y);
-    }
-
-    private String getTextureObjectKey(ObjectType type, int frame) {
-        String typeStr;
-        switch (type) {
-            case SHIP:
-                typeStr = "$$$ship";
-                break;
-            case TURRET:
-                typeStr = "$$$turret";
-                break;
-            case TURRET_BARREL:
-                typeStr = "$$$turretbarrel";
-                break;
-            case TURRET_UNDER:
-                typeStr = "$$$turretunder";
-                break;
-            case HARDPOINT:
-                typeStr = "$$$hardpoint";
-                break;
-            case HARDPOINT_BARREL:
-                typeStr = "$$$hardpointbarrel";
-                break;
-            case HARDPOINT_UNDER:
-                typeStr = "$$$hardpointunder";
-                break;
-            default:
-                return null;
-        }
-        return typeStr + frame;
+        if (metrics != null) { metrics[3]++; metrics[5]++; }
     }
 
     public static boolean isRegisteredNormalFallbackEnabled() {
@@ -1257,17 +1243,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                         continue;
                     }
 
-                    String path = entry.optString("path");
-                    SpriteAPI sprite = Global.getSettings().getSprite(path);
-                    if (sprite == null || sprite.getHeight() < 1f) {
-                        Global.getSettings().loadTexture(path);
-                        sprite = Global.getSettings().getSprite(path);
-                    }
-                    if (sprite == null || sprite.getHeight() < 1f) {
-                        continue;
-                    }
-
-                    registeredFallbackNormalSprites.put(entry.optString("id") + keySuffix, sprite);
+                    normalPaths.put(entry.optString("id") + keySuffix, entry.optString("path"));
                 } catch (Exception ex) {
                     // 其他 mod 的数据文件写错一行不该让游戏崩溃：跳过这一行，但记下是哪一行（原先连日志都没有）
                     LOG.warn("[FILMSHIELD] Skipped malformed normal CSV row " + (i + 2) + " in " + localPath
@@ -1315,11 +1291,31 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             return null;
         }
 
-        String keySuffix = getTextureObjectKey(type, frame);
+        String keySuffix = getStaticTextureObjectKey(type, frame);
         if (keySuffix == null) {
             return null;
         }
-        return registeredFallbackNormalSprites.get(id + keySuffix);
+        String path = normalPaths.get(id + keySuffix);
+        if (path == null) return null;
+        SpriteAPI sprite = loadedNormals.get(path);
+        if (sprite != null || loadedNormals.containsKey(path)) return sprite;
+        try {
+            var settings = Global.getSettings();
+            sprite = settings.getSprite(path);
+            if (sprite == null || sprite.getHeight() < 1f || sprite.getTextureId() <= 0) {
+                settings.loadTexture(path);
+                sprite = settings.getSprite(path);
+            }
+            if (sprite == null || sprite.getHeight() < 1f || sprite.getTextureId() <= 0) {
+                diagnosticWarning("invalid_normal:" + path, "Invalid registered normal " + path, null);
+                sprite = null;
+            }
+        } catch (IOException ex) {
+            diagnosticWarning("load_normal:" + path, "Cannot load registered normal " + path, ex);
+            sprite = null;
+        }
+        loadedNormals.put(path, sprite);
+        return sprite;
     }
 
     @SuppressWarnings("unchecked")
@@ -1405,55 +1401,52 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         return sprite;
     }
 
-    private boolean renderWeaponNormal(ShipAPI ship, WeaponAPI weapon) {
-        if (weapon == null || ship == null || !shouldRenderWeapon(weapon)) {
-            return false;
-        }
-
+    private boolean renderWeaponNormal(ShipAPI ship, WeaponAPI weapon, FilmShieldParts dest, Vector2f weaponLocation,
+                                       SpriteAPI originalUnder, SpriteAPI originalBarrel, SpriteAPI originalMain) {
         boolean rendered = false;
         float shipAlpha = getShipCombinedAlpha(ship);
-        Vector2f weaponLocation = new Vector2f(weapon.getLocation());
-        if (weapon.isDecorative() && weapon.isBeam() && weapon.getRenderOffsetForDecorativeBeamWeaponsOnly() != null) {
-            Vector2f additionalOffset = VectorUtils.rotate(weapon.getRenderOffsetForDecorativeBeamWeaponsOnly(),
-                    ship.getFacing(), new Vector2f());
-            weaponLocation = Vector2f.add(weaponLocation, additionalOffset, weaponLocation);
-        }
-
-        SpriteAPI originalUnder = weapon.getUnderSpriteAPI();
-        SpriteAPI underNormalSprite = getWeaponNormalSprite(weapon, ObjectType.HARDPOINT_UNDER, ObjectType.TURRET_UNDER);
+        SpriteAPI underNormalSprite = originalUnder == null ? null : getWeaponNormalSprite(weapon, ObjectType.HARDPOINT_UNDER, ObjectType.TURRET_UNDER);
         if (originalUnder != null && underNormalSprite != null) {
-            renderMatchedNormalSprite(underNormalSprite, originalUnder, weaponLocation,
-                    Math.min(shipAlpha, originalUnder.getAlphaMult()));
+            float alpha = Math.min(shipAlpha, originalUnder.getAlphaMult());
+            if (dest != null) dest.add(underNormalSprite, originalUnder, weaponLocation, alpha);
+            else renderMatchedNormalSprite(underNormalSprite, originalUnder, weaponLocation, alpha);
             rendered = true;
         }
 
-        SpriteAPI originalBarrel = weapon.getBarrelSpriteAPI();
-        SpriteAPI barrelNormalSprite = getWeaponNormalSprite(weapon, ObjectType.HARDPOINT_BARREL, ObjectType.TURRET_BARREL);
+        SpriteAPI barrelNormalSprite = originalBarrel == null ? null : getWeaponNormalSprite(weapon, ObjectType.HARDPOINT_BARREL, ObjectType.TURRET_BARREL);
+        if (metrics != null && dest == null && originalBarrel != null && barrelNormalSprite != null) { metrics[3]++; metrics[5]++; }
         if (originalBarrel != null && barrelNormalSprite != null && weapon.isRenderBarrelBelow()) {
-            SpriteAPI barrelNormal = barrelNormalSprite;
-            barrelNormal.setSize(originalBarrel.getWidth(), originalBarrel.getHeight());
-            barrelNormal.setCenter(originalBarrel.getCenterX(), originalBarrel.getCenterY());
-            weapon.renderBarrel(barrelNormal, weaponLocation, Math.min(shipAlpha, originalBarrel.getAlphaMult()));
+            normalBarrel(dest, weapon, barrelNormalSprite, originalBarrel, weaponLocation,
+                    Math.min(shipAlpha, originalBarrel.getAlphaMult()));
             rendered = true;
         }
 
-        SpriteAPI originalMain = weapon.getSprite();
-        SpriteAPI mainNormalSprite = getWeaponNormalSprite(weapon, ObjectType.HARDPOINT, ObjectType.TURRET);
+        SpriteAPI mainNormalSprite = originalMain == null ? null : getWeaponNormalSprite(weapon, ObjectType.HARDPOINT, ObjectType.TURRET);
         if (originalMain != null && mainNormalSprite != null) {
-            renderMatchedNormalSprite(mainNormalSprite, originalMain, weaponLocation,
-                    Math.min(shipAlpha, originalMain.getAlphaMult()));
+            float alpha = Math.min(shipAlpha, originalMain.getAlphaMult());
+            if (dest != null) dest.add(mainNormalSprite, originalMain, weaponLocation, alpha);
+            else renderMatchedNormalSprite(mainNormalSprite, originalMain, weaponLocation, alpha);
             rendered = true;
         }
 
         if (originalBarrel != null && barrelNormalSprite != null && !weapon.isRenderBarrelBelow()) {
-            SpriteAPI barrelNormal = barrelNormalSprite;
-            barrelNormal.setSize(originalBarrel.getWidth(), originalBarrel.getHeight());
-            barrelNormal.setCenter(originalBarrel.getCenterX(), originalBarrel.getCenterY());
-            weapon.renderBarrel(barrelNormal, weaponLocation, Math.min(shipAlpha, originalBarrel.getAlphaMult()));
+            normalBarrel(dest, weapon, barrelNormalSprite, originalBarrel, weaponLocation,
+                    Math.min(shipAlpha, originalBarrel.getAlphaMult()));
             rendered = true;
         }
 
         return rendered;
+    }
+
+    private static void normalBarrel(FilmShieldParts dest, WeaponAPI weapon, SpriteAPI normal, SpriteAPI original,
+                                     Vector2f location, float alpha) {
+        if (dest != null) {
+            dest.barrel(weapon, normal, original, location, alpha);
+        } else {
+            normal.setSize(original.getWidth(), original.getHeight());
+            normal.setCenter(original.getCenterX(), original.getCenterY());
+            weapon.renderBarrel(normal, location, alpha);
+        }
     }
 
     private boolean renderNormalCompositeTexture(ShipAPI ship, Vector2f shieldCenter, float shieldSize) {
@@ -1487,6 +1480,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             attribPushed = true;
 
             bindFramebuffer(normalCompositeBuffer);
+            if (metrics != null) metrics[9]++;
             GL11.glViewport(0, 0, NORMAL_PASS_TEXTURE_SIZE, NORMAL_PASS_TEXTURE_SIZE);
             GL11.glDisable(GL11.GL_BLEND);
             GL11.glDisable(GL11.GL_STENCIL_TEST);
@@ -1522,9 +1516,10 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                 renderedAny = true;
             }
 
-            if (ship.getChildModulesCopy() != null) {
-                for (ShipAPI module : ship.getChildModulesCopy()) {
-                    if (module == null || !module.isAlive() || module.isHulk() || module.getSpriteAPI() == null) {
+            List<ShipAPI> modules = ship.getChildModulesCopy();
+            if (modules != null) {
+                for (ShipAPI module : modules) {
+                    if (module == null || !module.isAlive() || module.isHulk() || !isModuleAttached(ship, module) || module.getSpriteAPI() == null) {
                         continue;
                     }
                     SpriteAPI moduleNormalSprite = getShipNormalSprite(module);
@@ -1537,7 +1532,8 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             }
 
             for (WeaponAPI weapon : ship.getAllWeapons()) {
-                if (renderWeaponNormal(ship, weapon)) {
+                if (shouldRenderWeapon(weapon) && renderWeaponNormal(ship, weapon, null, weaponRenderLocation(ship, weapon),
+                        weapon.getUnderSpriteAPI(), weapon.getBarrelSpriteAPI(), weapon.getSprite())) {
                     renderedAny = true;
                 }
             }
@@ -1573,6 +1569,36 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
     @Override
     public void render(CombatEngineLayers layer, ViewportAPI viewport) {
         if(layer!=CombatEngineLayers.ABOVE_SHIPS_AND_MISSILES_LAYER||engine==null) return;
+        metrics = engine.getCustomData().get("moci_filmshield_render_metrics") instanceof long[] m
+                && m.length >= 10 && !engine.isPaused() ? m : null;
+        long started = metrics == null ? 0L : System.nanoTime();
+        // Preserve the first-frame shader initialization and failure retry, even with shields down.
+        // Outside the viewport we still advance the animation, but need no GL state saves or clears.
+        visible.clear();
+        for (ShieldState state : renderableShieldShips) {
+            ShipAPI ship = state.ship;
+            if (shouldSkipFighterRendering(ship)) continue;
+            Vector2f center = FilmShield.visual(ship).getCenter(ship);
+            state.centerX = center.x;
+            state.centerY = center.y;
+            float dx = center.x - ship.getLocation().x, dy = center.y - ship.getLocation().y;
+            state.offset = (float)Math.sqrt(dx*dx + dy*dy);
+            float radius = Math.max(ship.getCollisionRadius(), state.radius) + state.offset;
+            if (viewport.isNearViewport(ship.getLocation(), radius * 2f)) visible.add(state);
+        }
+        if (visible.isEmpty() && normalSettingRead && (shaderInitialized || !FilmShieldSettings.enableShaders)) {
+            if (metrics != null) {
+                metrics[0]++;
+                metrics[1] += System.nanoTime() - started;
+            }
+            return;
+        }
+        if (metrics != null) {
+            // Do not bill asynchronous query readback to the renderer.
+            long beforeProbe = System.nanoTime();
+            probe.begin(metrics);
+            started += System.nanoTime() - beforeProbe;
+        }
         boolean supportsShaders=GLContext.getCapabilities().OpenGL20;
         int oldProgram=supportsShaders?GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM):0;
         int oldTexture=GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
@@ -1582,13 +1608,21 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         GL11.glPushClientAttrib(GL11.GL_CLIENT_VERTEX_ARRAY_BIT | GL11.GL_CLIENT_PIXEL_STORE_BIT);
         ShipAPI renderingShip = null;
         try {
+            if (!normalSettingRead) {
+                useNormals = FilmShieldSettings.useNormalRelief();
+                normalSettingRead = true;
+                if (!useNormals) {
+                    releaseNormalBuffer();
+                    FilmShieldBatch.releaseNormals();
+                }
+            }
             try { reportEnvironment(); }
             catch (RuntimeException error) { diagnosticWarning("environment_probe_exception", "GL environment probe failed", error); }
             ensureShaderInitializedFromRender(Math.max(0.016f,engine.getElapsedInLastFrame()));
             if(supportsShaders && !shaderInitialized) GL20.glUseProgram(0);
+            GL13.glActiveTexture(GL13.GL_TEXTURE0);
             GL13.glClientActiveTexture(GL13.GL_TEXTURE0);
             GL11.glMatrixMode(GL11.GL_MODELVIEW);
-            bindShaderOptimized();
             // 模板写掩码和清除值显式设好（随外层 glPushAttrib 一起恢复），不依赖别的 mod 留下的状态
             GL11.glStencilMask(0xFF);
             GL11.glClearStencil(0);
@@ -1601,18 +1635,45 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                     diagnosticWarning("stencil_unavailable_skip", "stencilBits=0 on framebuffer " + outerFramebuffer
                             + "; film shield skipped while it stays bound", null);
             }
-            if (!stencilAvailable) return;
-            for(ShipAPI ship:renderableShieldShips) {
-                if(shouldSkipFighterRendering(ship)||getShieldVisibility(ship)<=0f) continue;
-                Vector2f center=FilmShield.visual(ship).getCenter(ship);
-                float offset=Vector2f.sub(center,ship.getLocation(),null).length();
-                float radius=Math.max(ship.getCollisionRadius(),getSpreadRadius(ship))+offset;
-                if(ShaderLib.isOnScreen(ship.getLocation(),radius*2f)) {
-                    // The hit/normal passes reuse uniforms; invalidate before the next hull.
-                    cachedType=cachedSpreadProgress=cachedSpreadRadius=cachedQuadRadius=cachedCombinedAlpha=cachedFluxLevel=-999f;
-                    renderingShip = ship;
-                    processShield(ship);
+            if (!stencilAvailable || visible.isEmpty()) return;
+            if (surface == null) surface = Global.getSettings().getSprite("fx", "filmshield_surface");
+            if (fog == null) fog = Global.getSettings().getSprite("fx", "filmshield_fog");
+            // Keep processShield overrides working for existing subclasses.
+            if (!unsupportedBarrel && getClass() == FilmShieldRenderer.class && FilmShieldSettings.enableInstancing && shaderInitialized
+                    && GLContext.getCapabilities().OpenGL33 && ShaderLib.areBuffersAllowed()) {
+                if (batch == null) batch = new FilmShieldBatch();
+                if (batch.available()) {
+                    batch.begin(FilmShieldSettings.enableEdgeGlow && rimUniformAvailable);
+                    float pixelSize = viewport.getViewMult();
+                    float now = engine.getTotalElapsedTime(false);
+                    batch.checkResources(now);
+                    try {
+                        for (ShieldState state : visible) {
+                            renderingShip = state.ship;
+                            queueShield(state, pixelSize, now);
+                        }
+                    } catch (FilmShieldParts.UnsupportedBarrel ex) {
+                        // No draws have been submitted yet. Leave non-standard SpriteAPI use to the native renderer.
+                        unsupportedBarrel = true;
+                        diagnosticWarning("custom_barrel", "Using native barrel rendering for " + shipIdentity(renderingShip), ex);
+                    }
+                    if (metrics != null && metrics.length >= 14) metrics[10] += System.nanoTime() - started;
+                    if (!unsupportedBarrel && batch.draw(shaderManager, outerFramebuffer, fog.getTextureId(), metrics)) {
+                        for (ShieldState state : visible) {
+                            if (state.drewShapes && (now - lastProgramProbe >= 1f || !reportedRenderPaths.containsKey(state.ship)))
+                                reportRenderPath(state.ship, surface, fog, state.drewNormals, batch);
+                        }
+                        return;
+                    }
+                    currentShader = -1;
                 }
+            }
+            bindShaderOptimized();
+            for (ShieldState state : visible) {
+                ShipAPI ship = state.ship;
+                cachedType=cachedSpreadProgress=cachedSpreadRadius=cachedQuadRadius=cachedCombinedAlpha=cachedFluxLevel=-999f;
+                renderingShip = ship;
+                processShield(ship);
             }
         } catch (RuntimeException error) {
             diagnosticWarning("render_exception", "program=" + shader + ", shaderInitialized=" + shaderInitialized
@@ -1626,6 +1687,11 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             GL11.glMatrixMode(oldMatrixMode);
             GL11.glPopClientAttrib();
             GL11.glPopAttrib();
+            if (metrics != null) {
+                metrics[0]++;
+                metrics[1] += System.nanoTime() - started;
+                probe.end();
+            }
         }
     }
 
@@ -1638,6 +1704,72 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
             GL11.glClear(GL11.GL_STENCIL_BUFFER_BIT);
         }
         return ++stencilRef;
+    }
+
+    private void queueShield(ShieldState state, float pixelSize, float now) {
+        ShipAPI ship = state.ship;
+        state.drewShapes = false;
+        if (ship.getSpriteAPI() == null) return;
+        ShieldVisual visual = FilmShield.visual(ship);
+        FilmShieldBatch.Hull hull = batch.next();
+        hull.shipX = ship.getLocation().x;
+        hull.shipY = ship.getLocation().y;
+        float dx = state.centerX - hull.shipX, dy = state.centerY - hull.shipY;
+        float size = renderSize(state.radius, state.offset);
+        hull.reset(state.centerX, state.centerY, ship.getFacing(), size);
+        hull.spread = state.radius;
+        hull.progress = state.progress;
+        hull.alpha = getShipCombinedAlpha(ship) * visibility(state.fade);
+        hull.flux = Math.max(0f, Math.min(1f, visual.getLevel(ship)));
+        hull.low = visual.getLowColor();
+        hull.high = visual.getHighColor();
+        hull.glowWidth = getEdgeGlowWidth(ship);
+        hull.glowHalf = Math.min(size * .5f, state.extent + hull.glowWidth * EDGE_GLOW_QUAD_MARGIN + 4f);
+        boolean normals = useNormals && normalUniformsAvailable && now >= state.retryAt;
+        appendShip(hull, ship, normals);
+        List<ShipAPI> modules = state.modules;
+        if (modules != null) {
+            for (ShipAPI module : modules) {
+                if (module == null || !module.isAlive() || module.isHulk() || !isModuleAttached(ship, module)) continue;
+                appendShip(hull, module, normals);
+            }
+        }
+        for (WeaponAPI weapon : state.weapons) {
+            if (!eligibleWeapon(weapon)) continue;
+            SpriteAPI under = weapon.getUnderSpriteAPI(), barrel = weapon.getBarrelSpriteAPI(), main = weapon.getSprite();
+            if (under == null && barrel == null && main == null) continue;
+            Vector2f location = weaponRenderLocation(ship, weapon);
+            hull.shapes.add(under, under, location, 1f);
+            hull.shapes.barrel(weapon, barrel, barrel, location, 1f);
+            hull.shapes.add(main, main, location, 1f);
+            if (normals) renderWeaponNormal(ship, weapon, hull.normals, location, under, barrel, main);
+        }
+        if (normals && hull.normals.count == 0) state.retryAt = now + NORMAL_RETRY_INTERVAL;
+        hull.centerRelX = hull.c * dx + hull.s * dy;
+        hull.centerRelY = hull.c * dy - hull.s * dx;
+        var hits = visual.getHits();
+        if (hits != null && !hits.isEmpty())
+            drawHits(hits, visual, ship, ship, null, hull.alpha, null, hull.invSize, hull);
+        if (modules != null) {
+            for (ShipAPI module : modules) {
+                if (module == null || !module.isAlive() || module.isHulk() || !isModuleAttached(ship, module)) continue;
+                ShieldVisual child = FilmShield.visual(module);
+                if (child == null || child == visual) continue;
+                var childHits = child.getHits();
+                if (childHits != null && !childHits.isEmpty())
+                    drawHits(childHits, child, ship, module, module, hull.alpha, null, hull.invSize, hull);
+            }
+        }
+        batch.accept(hull, pixelSize);
+        state.drewShapes = hull.shapes.count > 0;
+        state.drewNormals = hull.normals.count > 0;
+    }
+
+    private void appendShip(FilmShieldBatch.Hull hull, ShipAPI ship, boolean normals) {
+        SpriteAPI sprite = ship.getSpriteAPI();
+        if (sprite == null) return;
+        hull.shapes.add(sprite, sprite, ship.getLocation(), 1f);
+        if (normals) hull.normals.add(getShipNormalSprite(ship), sprite, ship.getLocation(), getShipCombinedAlpha(ship));
     }
 
     protected void processShield(ShipAPI ship) {
@@ -1695,6 +1827,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         }
 
         // 渲染主舰船
+        long beforeShapes = metrics == null ? 0 : metrics[3];
         SpriteAPI ss = ship.getSpriteAPI();
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, ss.getTextureId());
@@ -1718,19 +1851,21 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         for (WeaponAPI weapon : shapeWeapons) {
             renderWeaponShape(ship, weapon);
         }
+        if (metrics != null) {
+            metrics[2]++;
+            metrics[3]++;
+            for (var modules : modulesByTexture.values()) metrics[3] += modules.size();
+            metrics[4] += metrics[3] - beforeShapes;
+        }
 
         // 额外法线合成贴图：读取舰船/武器法线，供护盾shader做起伏光照
-        if (FilmShieldSettings.enableNormalRelief && ENABLE_NORMAL_RELIEF && normalUniformsAvailable) {
+        if (useNormals && normalUniformsAvailable) {
             // 上次什么法线都没画出来的船，隔 NORMAL_RETRY_INTERVAL 秒再试：没有法线图时这一步也要切缓冲、清屏、逐个查表
             float now = engine.getTotalElapsedTime(false);
-            Float retryAt = normalRetryAt.get(ship);
-            if (retryAt == null || now >= retryAt) {
+            ShieldState state = states.get(ship);
+            if (state != null && now >= state.retryAt) {
                 hasNormalRelief = renderNormalCompositeTexture(ship, shieldCenter, max);
-                if (hasNormalRelief) {
-                    normalRetryAt.remove(ship);
-                } else {
-                    normalRetryAt.put(ship, now + NORMAL_RETRY_INTERVAL);
-                }
+                if (!hasNormalRelief) state.retryAt = now + NORMAL_RETRY_INTERVAL;
             }
         }
         // 外缘发光用的轮廓贴图；需要着色器、rimTex uniform、VBO 和离屏缓冲都可用
@@ -1759,10 +1894,9 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, shield.getTextureId());
         GL13.glActiveTexture(GL13.GL_TEXTURE1);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, hitFx.getTextureId());
-        if (normalUniformsAvailable) {
+        if (hasNormalRelief) {
             GL13.glActiveTexture(GL13.GL_TEXTURE2);
-            int normalTexture = hasNormalRelief ? normalCompositeTexture : flatNormalTexture;
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, normalTexture >= 0 ? normalTexture : 0);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, normalCompositeTexture);
         }
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
 
@@ -1854,6 +1988,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         if (hasEdgeGlow) {
             renderEdgeGlow(ship, shieldData, spreadLevel, combinedShieldAlpha, ref);
         }
+        if (metrics != null) metrics[3] += hasEdgeGlow ? 3 : 1;
 
         // 清理OpenGL状态
         GL11.glDisable(GL11.GL_STENCIL_TEST);
@@ -1895,10 +2030,9 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, shield.getTextureId());
         GL13.glActiveTexture(GL13.GL_TEXTURE1);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, hitFx.getTextureId());
-        if (normalUniformsAvailable) {
+        if (hasNormalRelief) {
             GL13.glActiveTexture(GL13.GL_TEXTURE2);
-            int normalTexture = hasNormalRelief ? normalCompositeTexture : flatNormalTexture;
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, normalTexture >= 0 ? normalTexture : 0);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, normalCompositeTexture);
         }
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
 
@@ -1913,13 +2047,13 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         }
 
         if (hitDatas != null) {
-            drawHits(hitDatas, visual, ship, ship, null, combinedShieldAlphaBase, shieldCenterRel, invShieldRenderSize);
+            drawHits(hitDatas, visual, ship, ship, null, combinedShieldAlphaBase, shieldCenterRel, invShieldRenderSize, null);
         }
         if (hitModules != null) {
             for (ShipAPI module : hitModules) {
                 ShieldVisual moduleVisual = FilmShield.visual(module);
                 drawHits(moduleVisual.getHits(), moduleVisual, ship, module, module, combinedShieldAlphaBase,
-                        shieldCenterRel, invShieldRenderSize);
+                        shieldCenterRel, invShieldRenderSize, null);
             }
         }
 
@@ -1953,7 +2087,7 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
      */
     private void drawHits(java.util.List<? extends ShieldHit> hitDatas, ShieldVisual visual, ShipAPI frameShip,
             ShipAPI levelShip, ShipAPI hitShip, float combinedShieldAlphaBase, Vector2f shieldCenterRel,
-            float invShieldRenderSize) {
+            float invShieldRenderSize, FilmShieldBatch.Hull queued) {
         for (ShieldHit hit : hitDatas) {
             float hitLevel=hit.getLevel(), hitSize=hit.getSize();
             Vector2f rel=hit.getRel();
@@ -1964,6 +2098,11 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                 rel = VectorUtils.rotate(world, -frameShip.getFacing(), world);
             }
 
+            if (queued != null) {
+                queued.hit(rel.x, rel.y, hitSize, hitLevel, Math.max(0f, Math.min(1f, visual.getLevel(levelShip))));
+                continue;
+            }
+            if (metrics != null) { metrics[3]++; metrics[6]++; }
             if (shaderInitialized) {
                 // type = 1: 击中效果模式
                 GL20.glUniform1f(uniform[2], 1.0f + combinedShieldAlphaBase);
@@ -2020,22 +2159,29 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
                 + ", gl=" + GL11.glGetString(GL11.GL_VERSION)
                 + ", glsl=" + (GLContext.getCapabilities().OpenGL20 ? GL11.glGetString(GL20.GL_SHADING_LANGUAGE_VERSION) : "unsupported")
                 + ", shadersEnabled=" + FilmShieldSettings.enableShaders
-                + ", normalRelief=" + FilmShieldSettings.enableNormalRelief
+                + ", normalRelief=" + useNormals
                 + ", edgeGlow=" + FilmShieldSettings.enableEdgeGlow
                 + ", buffersAllowed=" + ShaderLib.areBuffersAllowed()
                 + ", stencilBits=" + GL11.glGetInteger(GL11.GL_STENCIL_BITS));
     }
 
     private void reportRenderPath(ShipAPI ship, SpriteAPI surface, SpriteAPI fx, boolean normalRelief) {
+        reportRenderPath(ship, surface, fx, normalRelief, null);
+    }
+
+    private void reportRenderPath(ShipAPI ship, SpriteAPI surface, SpriteAPI fx, boolean normalRelief, FilmShieldBatch active) {
+        int program = active == null ? shader : active.effectProgram();
+        int normalBuffer = active == null ? normalCompositeBuffer : active.normalFramebuffer();
         Boolean previous = reportedRenderPaths.get(ship);
         if (previous == null || previous.booleanValue() != shaderInitialized) {
             reportedRenderPaths.put(ship, shaderInitialized);
             String line = "[FILMSHIELD_RENDER] ship_render path=" + (shaderInitialized ? "shader" : "fixed_pipeline")
-                    + " " + renderIdentity() + ", " + shipIdentity(ship) + ", program=" + shader
+                    + " " + renderIdentity() + ", " + shipIdentity(ship) + ", program=" + program
+                    + ", instanced=" + (active != null)
                     + ", reason=" + (!FilmShieldSettings.enableShaders ? "config_disabled" : shaderFailure)
                     + ", surfaceTex=" + surface.getTextureId() + ", fxTex=" + fx.getTextureId()
                     + ", hullTex=" + ship.getSpriteAPI().getTextureId()
-                    + ", normalRelief=" + normalRelief + ", normalBuffer=" + normalCompositeBuffer
+                    + ", normalRelief=" + normalRelief + ", normalBuffer=" + normalBuffer
                     + ", renderSize=" + calculateTotalShipSize(ship) + ", modules=" + ship.getChildModulesCopy().size();
             if (shaderInitialized) LOG.info(line); else LOG.warn(line);
             if (surface.getTextureId() <= 0 || fx.getTextureId() <= 0)
@@ -2045,11 +2191,11 @@ public class FilmShieldRenderer extends BaseCombatLayeredRenderingPlugin {
         float now = engine.getTotalElapsedTime(false);
         if (shaderInitialized && now - lastProgramProbe >= 1f) {
             lastProgramProbe = now;
-            boolean valid = GL20.glIsProgram(shader);
-            int linked = valid ? GL20.glGetProgrami(shader, GL20.GL_LINK_STATUS) : 0;
+            boolean valid = GL20.glIsProgram(program);
+            int linked = valid ? GL20.glGetProgrami(program, GL20.GL_LINK_STATUS) : 0;
             int bound = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
-            if (!valid || linked == GL11.GL_FALSE || bound != shader)
-                diagnosticWarning("program_state_mismatch", "program=" + shader + ", valid=" + valid
+            if (!valid || linked == GL11.GL_FALSE || bound != program)
+                diagnosticWarning("program_state_mismatch", "program=" + program + ", valid=" + valid
                         + ", linked=" + linked + ", bound=" + bound + ", " + shipIdentity(ship), null);
             if (!GL11.glIsTexture(surface.getTextureId()) || !GL11.glIsTexture(fx.getTextureId()))
                 diagnosticWarning("texture_invalid", "surfaceTex=" + surface.getTextureId()
