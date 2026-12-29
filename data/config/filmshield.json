@@ -4,5 +4,6 @@
   "fighterLimit": 150,
   "enableNormalRelief": true,
   "enableEdgeGlow": true,
+  "enableInstancing": true,
   "enableShaders": true
 }

@@ -1,0 +1,2 @@
+fieldID,fieldName,fieldType,defaultValue,secondaryValue,fieldDescription,minValue,maxValue,tab
+moci_filmshield_normalRelief,贴膜盾法线起伏,Boolean,true,,使用 GraphicsLib 和各模组注册的法线贴图。关闭后可减少显存占用和绘制开销，保留贴膜、轮廓和受击效果。下场战斗生效。,,,

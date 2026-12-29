@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | mod ID | `moci_filmshield`（常量 `FilmShield.MOD_ID`） |
-| 版本 / API 主版本 | `1.1.1` / `1`（`FilmShield.API_VERSION`） |
+| 版本 / API 主版本 | `1.2.0` / `1`（`FilmShield.API_VERSION`） |
 | 游戏 / Java | Starsector 0.98 / Java 17 |
 | 运行依赖 | LazyLib（`lw_lazylib`）、GraphicsLib（`shaderLib`）。不依赖 Moci、MagicLib、LunaLib |
 | 公共包 | `org.moci.filmshield.api`（`FilmShield`、`FilmShieldProvider`、`ShieldProfile`、`ShieldVisual`、`ShieldHit`、`ShieldHooks`） |
@@ -20,7 +20,7 @@
 
 ### 必做
 
-1. 接入方 `mod_info.json` 的 `dependencies` 加：`{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.1.1"}`。
+1. 接入方 `mod_info.json` 的 `dependencies` 加：`{"id":"moci_filmshield","name":"Moci的贴膜盾前置","version":"1.2.0"}`。
 2. 编译 classpath 加 `FilmShield.jar`；**不要**把它或 `org/moci/filmshield/**` 打进接入方自己的 jar。
 3. 接入用的船插必须实现 `FilmShieldProvider`（继承 `FilmShieldHullmod` 会自动带上）。没有这个标记的船插不参加选择。
 
@@ -137,7 +137,7 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 
 ### 法线贴图
 
-在 `ModPlugin.onApplicationLoad` 调 `FilmShield.registerNormalTextureDataCSV("data/config/<自己的>.csv")`。GraphicsLib texture CSV 格式，只读 `map=normal` 行。可以多个 mod 各注册一张。
+在 `ModPlugin.onApplicationLoad` 调 `FilmShield.registerNormalTextureDataCSV("data/config/<自己的>.csv")`。GraphicsLib texture CSV 格式，只读 `map=normal` 行。可以多个 mod 各注册一张。只登记路径，开启法线时按需加载。LunaSettings 的 `moci_filmshield_normalRelief` 只控制贴膜法线，不能修改 GraphicsLib 全局设置，也不要卸载共享资源。
 
 ### 必须遵守
 
@@ -154,7 +154,7 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 
 ### 接入后自查
 
-- [ ] `mod_info.json` 依赖版本是 `1.1.1`
+- [ ] `mod_info.json` 依赖版本是 `1.2.0`
 - [ ] 接入方 jar 里没有 `org/moci/filmshield/`
 - [ ] 船插类实现了 `FilmShieldProvider`，`hull_mods.csv` 的 `script` 列指向它
 - [ ] 所有副作用都在选择判断之后
@@ -173,7 +173,9 @@ public class MyCoating extends MyBaseHullMod implements FilmShieldProvider {
 ./package.ps1    # 构建并打发布包 releases/Moci的贴膜盾前置-<version>.zip；已构建过可加 -SkipBuild
 ```
 
-需要 JDK 17、Maven，以及放在 `-LibDirectory`（默认上级 `lib/`）里的 `starfarer.api.jar`、`lwjgl.jar`、`lwjgl_util.jar`、`LazyLib.jar`、`Graphics.jar`、`log4j-1.2.9.jar`、`json.jar`。这些第三方文件、编译产物和发布包都不进 git。测试在 `tests/`，只用游戏接口替身，不需要启动游戏。
+需要 JDK 17、Maven，以及放在 `-LibDirectory`（默认上级 `lib/`）里的 `starfarer.api.jar`、`lwjgl.jar`、`lwjgl_util.jar`、`LazyLib.jar`、`Graphics.jar`、`log4j-1.2.9.jar`、`json.jar` 和仅用于编译设置接口的 `LunaLib.jar`。运行时 LunaLib 仍为可选。这些第三方文件、编译产物和发布包都不进 git。测试在 `tests/`，只用游戏接口替身，不需要启动游戏。
+
+使用 OpenGL 3.3 实例化时，`FilmShieldParts` 收集部件，`FilmShieldBatch` 提交各通道，`filmshield_parts.*` 和 `filmshield.*` 一起分发。后者用 `FILMSHIELD_BATCH` 宏区分实例和逐舰输入。材质不同不能重排半透明精灵，形状可能重叠时不能共享模板编号。保留每 512 纹素对应的世界范围和逐舰回退。驱动验证在构建后运行 `./tests/check-render.ps1 -GameRoot <0.98a 游戏根目录>`。
 
 ### 旧版方法兼容
 

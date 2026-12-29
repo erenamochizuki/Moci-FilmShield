@@ -8,23 +8,45 @@
 // All gameplay-facing uniforms keep the 1.4.0 names and meanings; rimTex is optional.
 // Performance rules: multiply by reciprocals instead of dividing, compare squared distances.
 
-uniform sampler2D shieldTex;
 uniform sampler2D fxTex;
+uniform sampler2D normalTex;
+uniform sampler2D rimTex;
+uniform vec3 normalLightDir;
+varying vec2 fragUV;
+
+#ifdef FILMSHIELD_BATCH
+varying vec4 batchClip;
+varying vec4 batchState;
+varying vec4 batchArgs;
+varying vec4 batchLow;
+varying vec4 batchHigh;
+varying float tileHalf;
+#define state batchState
+#define type batchArgs.w
+#define gnColor batchArgs.xyz
+#define lowColor batchLow.rgb
+#define fluxLevel batchLow.a
+#define highColor batchHigh.rgb
+#define normalCtrl vec4(batchHigh.a, batchHigh.a, 0.0, 0.0)
+
+// Tiles use the original 512 texels per UV unit. Keep bilinear taps inside this ship.
+vec2 tileUV(vec2 uv) {
+    float limit = tileHalf - 0.0009765625;
+    return batchClip.zw + clamp(uv, 0.5 - limit, 0.5 + limit) * vec2(0.25, 0.5);
+}
+float mask(vec2 uv) { return texture2D(rimTex, tileUV(uv)).r; }
+#else
+uniform sampler2D shieldTex;
 uniform float type;
 uniform vec4 state;
 uniform vec3 gnColor;
 uniform float fluxLevel;
-uniform sampler2D normalTex;
 uniform vec4 normalCtrl;
-uniform vec3 normalLightDir;
-
-varying vec2 fragUV;
-
 uniform vec3 lowColor;
 uniform vec3 highColor;
-
-// Hull silhouette rendered into the shield quad's UV space; alpha ~1 on the hull, 0 elsewhere.
-uniform sampler2D rimTex;
+vec2 tileUV(vec2 uv) { return uv; }
+float mask(vec2 uv) { return texture2D(rimTex, uv).a; }
+#endif
 
 const float TAU = 6.2831853;
 const float INV_HEX_CELL = 0.0666667;   // 1 / 15 world units per hex cell
@@ -38,7 +60,7 @@ vec4 applyNormalRelief(vec2 uv, vec3 baseColor) {
         return vec4(baseColor, alphaMul);
     }
 
-    vec3 n = texture2D(normalTex, uv).xyz * 2.0 - 1.0;
+    vec3 n = texture2D(normalTex, tileUV(uv)).xyz * 2.0 - 1.0;
     n *= inversesqrt(max(dot(n, n), 1.0e-8));
 
     vec3 l = normalLightDir; // already normalized on the CPU
@@ -73,10 +95,10 @@ float waveBand(float x, float invFront, float invWake) {
 float ringCoverage(vec2 uv, vec2 a, vec2 b) {
     vec2 c = (a + b) * 0.7071068;
     vec2 e = (a - b) * 0.7071068;
-    float s = texture2D(rimTex, uv + a).a + texture2D(rimTex, uv - a).a
-            + texture2D(rimTex, uv + b).a + texture2D(rimTex, uv - b).a
-            + texture2D(rimTex, uv + c).a + texture2D(rimTex, uv - c).a
-            + texture2D(rimTex, uv + e).a + texture2D(rimTex, uv - e).a;
+    float s = mask(uv + a) + mask(uv - a)
+            + mask(uv + b) + mask(uv - b)
+            + mask(uv + c) + mask(uv - c)
+            + mask(uv + e) + mask(uv - e);
     return clamp(s * 0.1875, 0.0, 1.0);   // 1/8 * 1.5: silhouette alpha may land as low as ~0.64
 }
 
@@ -102,6 +124,10 @@ vec4 shieldLight(vec3 tint, float glow, float crest, float cells, float grid, fl
 }
 
 void main() {
+#ifdef FILMSHIELD_BATCH
+    // Adjacent ships may share a stencil reference. Clip the large wave and hit quads to this ship.
+    if (any(greaterThan(abs(batchClip.xy), vec2(1.0)))) discard;
+#endif
     vec4 col = vec4(1.0); // only the stencil pass (type 3) samples shieldTex
     float alpha = 0.0;
     vec3 finalColor = vec3(0.2, 0.4, 1.0);
@@ -241,10 +267,12 @@ void main() {
         col = shieldLight(tint, glow * gain, crest * gain, 0.0, 0.0, 0.0, 1.0);
         alpha = 1.0;
         finalColor = vec3(1.0, 1.0, 1.0);
+#ifndef FILMSHIELD_BATCH
     } else {
         col = texture2D(shieldTex, fragUV);
         alpha = 1.0;
         finalColor = gnColor + vec3(fluxLevel * 0.0001);
+#endif
     }
 
     vec4 relief = applyNormalRelief(reliefUV, finalColor);
